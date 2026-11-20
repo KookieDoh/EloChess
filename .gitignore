@@ -12,6 +12,7 @@ dataset/
 Stockfish/
 
 src/runs/
+models/
 
 *.csv
 Generate_positions/
