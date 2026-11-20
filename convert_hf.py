@@ -1,3 +1,15 @@
+"""
+steps used to get the models (already in the github):
+python -c "from huggingface_hub import snapshot_download; print(snapshot_download('naapeli/chess-puzzle-generator', revision='V2', local_dir='models/r1_v2'))"
+python -c "from huggingface_hub import snapshot_download; print(snapshot_download('naapeli/chess-puzzle-generator', revision='V1', local_dir='models/r1_v1'))"
+
+run this to get the .pt versions of the models (not in the github):
+python convert_hf.py models/rl_v1 src/runs/rl/hf/rl_v1.pt
+python convert_hf.py models/rl_v2 src/runs/rl/hf/rl_v2.pt
+
+Note that this script was written by generative AI to convert the json files into .pt
+"""
+
 import sys, json, dataclasses, torch
 from pathlib import Path
 sys.path.insert(0, "src")
@@ -16,7 +28,7 @@ names = {f.name for f in dataclasses.fields(Config)}
 for k, v in cfg_json.items():
     if k in names:
         setattr(config, k, tuple(v) if isinstance(v, list) else v)
-#config.__post_init__() added later
+#config.__post_init__() #added later
 print("ignored HF config keys:", [k for k in cfg_json if k not in names and not k.startswith("_")])
 print("use_context =", config.use_context, "| predict_moves =", config.predict_moves)
 
