@@ -1,3 +1,14 @@
+"""
+To get lichess dataset locally (should already be in data/) on this repo
+python -c "from huggingface_hub import HfApi, snapshot_download; r=[c.commit_id for c in HfApi().list_repo_commits('Lichess/chess-puzzles', repo_type='dataset') if c.commit_id.startswith('b57be21d4e')][0]; print(snapshot_download('Lichess/chess-puzzles', repo_type='dataset', revision=r, local_dir='data/lichess_puzzles_2026-01-05'))"
+
+Need to run:
+python make_testset.py
+
+Note this script was made by generative AI to make 
+the test set in the format generate_positions.py expects
+"""
+
 import sys, os, glob
 import chess
 import pandas as pd
