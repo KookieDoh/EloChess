@@ -91,8 +91,9 @@ if slurm_cpus is not None:
     n_jobs = int(slurm_cpus) - 2
 else:
     n_jobs = max(1, os.cpu_count() - 2)
-stockfish_path = base_path / ".." / "Stockfish" / "src" / "stockfish"
-
+# stockfish_path = base_path / ".." / "Stockfish" / "src" / "stockfish"
+# stockfish_path = base_path / ".." / "Stockfish" / "src" / ("stockfish.exe" if os.name == "nt" else "stockfish")
+stockfish_path = os.environ.get("STOCKFISH_PATH") or (base_path / ".." / "Stockfish" / "src" / ("stockfish.exe" if os.name == "nt" else "stockfish"))
 engine_pool = queue.Queue()
 for _ in range(n_jobs):
     engine = SimpleEngine.popen_uci(stockfish_path)
