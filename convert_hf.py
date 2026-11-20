@@ -1,9 +1,9 @@
 """
-steps used to get the models (already in the github):
+steps used to get the models (run first):
 python -c "from huggingface_hub import snapshot_download; print(snapshot_download('naapeli/chess-puzzle-generator', revision='V2', local_dir='models/r1_v2'))"
 python -c "from huggingface_hub import snapshot_download; print(snapshot_download('naapeli/chess-puzzle-generator', revision='V1', local_dir='models/r1_v1'))"
 
-run this to get the .pt versions of the models (not in the github):
+run this to get the .pt versions of the models:
 python convert_hf.py models/rl_v1 src/runs/rl/hf/rl_v1.pt
 python convert_hf.py models/rl_v2 src/runs/rl/hf/rl_v2.pt
 
