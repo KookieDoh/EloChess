@@ -46,3 +46,15 @@ class Config:
     train_logging_interval: int = 100
     save_interval: int = 10_000
     n_validation_generations: int = 1
+
+    # elo_only is false if it is the original unsupervised model and 
+    # true if it is the elo-only SFT
+    elo_only: bool = False
+    
+    # cond_drop is conditioning dropout for classifier-free guidance, we randomly drop
+    # with some probability the conditioning input with null so the model can learn both
+    # conditional and unconditional examples (i.e. this is to prep for CFG during our SFT
+    # step when we train with (position, Elo) pairs)
+    # cond_drop is 0 when we run the supervised checkpoint, and can be set to something like
+    # 0.1 for Elo-only SFT (position, Elo pairs)
+    cond_drop: float = 0.0
