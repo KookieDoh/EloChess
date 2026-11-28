@@ -172,7 +172,7 @@ def main():
     )
     print("Missing keys:", missing)
     print("Unexpected keys:", unexpected)
-    assert set(missing) == {"null_rating_embedding"}
+    assert set(missing) == {"null_elo_embedding"}
     assert not unexpected
             
     if continue_from_checkpoint:

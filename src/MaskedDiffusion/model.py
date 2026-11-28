@@ -71,7 +71,7 @@ class MaskedDiffusion(nn.Module):
             # target with the null embedding (self.null_elo_embedding)
             if drop_elo is not None:
                 # replace selected ratings with null embeddings according to drop_elo
-                emb_ratings = torch.where(drop_elo[:, None, None], self.null_rating_embedding.to(emb_ratings.dtype), emb_ratings)
+                emb_ratings = torch.where(drop_elo[:, None, None], self.null_elo_embedding.to(emb_ratings.dtype), emb_ratings)
                 context = torch.cat([context, emb_ratings], dim=1)
             # the following lines are what was originally here, we essentially use the same thing above except we check if we're doing
             # Elo-only SFT and we also prep the null embeddings for classifier-free guidancd

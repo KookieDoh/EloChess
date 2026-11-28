@@ -39,7 +39,7 @@ def uniqueness(fen, engine: SimpleEngine):
     second = info[1]["score"].pov(board.turn)
     return win_chances(best) - win_chances(second) > TAU_UNI
 
-def counter_intuitive_value(fen, engine: SimpleEngine):
+def counter_intuitive_value(fen, engine: SimpleEngine): # computes r_cnt in the paper
     board = chess.Board(fen)
     if board.is_game_over(): return 0  # NOTE: just check that the model has not generated a position that is checkmate already
     history = []        
