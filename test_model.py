@@ -1,3 +1,4 @@
+# tests generating a puzzle with the downloaded hugging face model
 import torch
 from diffusers import DiffusionPipeline
 
