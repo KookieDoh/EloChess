@@ -170,6 +170,20 @@ def save_board(
     except Exception:
         pass
 
+# ---- Elo / Glicko-2 conditioning additions -------------------------------------------------
+LAM_ELO = 10.0
+ELO_SIGMA = 150.0
+RATING_PREDICTOR = None   # callable: (fens, pvs) -> (N,) unscaled predicted rating (NaN on failure)
+
+
+def uses_themes(config):
+    return config.use_context and not getattr(config, "elo_only", False)
+
+
+def rating_reward(pred_rating, target_rating, sigma):
+    return torch.exp(-0.5 * ((pred_rating.float() - target_rating.float()) / sigma) ** 2)
+
+
 def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
     x_t_cpu = x_t.cpu()
     batch_size = len(x_t_cpu)
@@ -189,11 +203,12 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
     move_matches = torch.zeros(batch_size, dtype=bool)
     cp_losses = torch.full((batch_size,), float("nan"), dtype=torch.float32)
     # themes_match = torch.zeros(batch_size, dtype=bool)
-    themes_match = torch.zeros(batch_size, dtype=bool) if config.use_context else torch.ones(batch_size, dtype=bool)
+    themes_match = torch.zeros(batch_size, dtype=bool) if uses_themes(config) else torch.ones(batch_size, dtype=bool)
     extra_theme_counts = torch.zeros(batch_size, dtype=torch.float32)
-    # rating_penalty = torch.zeros(batch_size, dtype=torch.float32)
+    r_rating = torch.zeros(batch_size, dtype=torch.float32)
+    pred_ratings = torch.full((batch_size,), float("nan"), dtype=torch.float32)
 
-    if config.use_context and themes_tokens is not None:
+    if uses_themes(config) and themes_tokens is not None:
         themes = theme_preprocessor.inverse_transform(themes_tokens.cpu().numpy())
     else:
         themes = [None] * batch_size
@@ -262,7 +277,7 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         inter_batch_fen_dist[i], inter_batch_pv_dist[i], inter_batch_abstracted_pv_dist[i] = inter_batch_distances(fen, pv, sampled_fens, sampled_pvs)
 
         generation_themes = generation_themes_list[i]
-        if config.use_context and themes[i] is not None:
+        if uses_themes(config) and themes[i] is not None:
             themes_match[i] = theme_reward(themes[i], generation_themes)
             extra_theme_counts[i] = count_extra_themes(themes[i], generation_themes)
 
@@ -310,6 +325,16 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
     )
     # pass_diversity_filtering = torch.ones(batch_size, dtype=bool)
 
+    gate = legal_position & pass_diversity_filtering & piece_counts & themes_match & unique_solution
+    if RATING_PREDICTOR is not None and ratings is not None and gate.any():
+        gate_idx = gate.nonzero().flatten().tolist()
+        # predictor takes (fens, solution lines): the Stockfish PV already computed above
+        pred = RATING_PREDICTOR([batch_fens[i] for i in gate_idx],
+                                [unique_batch_pvs[i] for i in gate_idx]).float().cpu()   # unscaled Glicko-2
+        target = ratings.cpu().float()[gate]                                              # `ratings` is UNSCALED here
+        pred_ratings[gate] = pred
+        r_rating[gate] = torch.nan_to_num(rating_reward(pred, target, ELO_SIGMA), nan=0.0)   # failed prediction -> 0
+    have_pred = RATING_PREDICTOR is not None and ratings is not None and gate.any()
     components = {
         "legal_rate": legal_position.float().mean().item(),
         "uniqueness_rate": unique_solution.float().mean().item(),
@@ -330,7 +355,9 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         "intra_dist": intra_distances[is_valid].float().mean().item() if is_valid.any() else 0,
         "inter_dist": inter_distances[is_valid].float().mean().item() if is_valid.any() else 0,
         "all_dist": all_distances[is_valid].float().mean().item() if is_valid.any() else 0,
-        # "rating_abs_diff": (-1000 * rating_penalty[is_valid]).float().mean().item() if is_valid.any() and config.use_context else 0,
+        "rating_reward": r_rating[gate].mean().item() if have_pred else 0,
+        "rating_abs_err": (pred_ratings[gate] - ratings.cpu().float()[gate]).abs().mean().item() if have_pred else 0,
+        "rating_within_100": ((pred_ratings[gate] - ratings.cpu().float()[gate]).abs() <= 100).float().mean().item() if have_pred else 0,
         "pass_diversity_filtering": pass_diversity_filtering[is_valid].float().mean().item() if is_valid.any() else 0,
         "move_match_rate": move_matches[legal_position].float().mean().item() if legal_position.any() and config.predict_moves else 0,
         "cp_loss": cp_losses[is_valid & ~torch.isnan(cp_losses)].mean().item() if (is_valid & ~torch.isnan(cp_losses)).any() and config.predict_moves else 0,
@@ -345,7 +372,8 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
     rewards = torch.zeros(batch_size, dtype=torch.float32)
     # positive_rewards = 1.0 + 20 * counter_intuitive_values
     positive_rewards = 1.0 + 20.0 * counter_intuitive_values + torch.where(counter_intuitive_solution, 3.0, 0.0) + torch.where(effective_move_match, 0.5, 0.0)
-    rewards = torch.where(legal_position & pass_diversity_filtering & piece_counts & themes_match & unique_solution, positive_rewards, rewards)
+    positive_rewards = positive_rewards + LAM_ELO * r_rating
+    rewards = torch.where(gate, positive_rewards, rewards)
     # rewards = torch.where(legal_position & pass_diversity_filtering & piece_counts & themes_match & effective_move_match & unique_solution & (counter_intuitive_values > 0.0), 1.0, rewards)
     rewards = torch.where(~legal_position, -2.0, rewards)
     rewards = rewards.to(torch.float32)
@@ -439,7 +467,14 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
         trajectories = [] # Tuples of (x_t, x_s, p_mask, old_log_probs)
 
         # Generate themes and ratings if use_context
-        if config.use_context:
+        if config.use_context and getattr(config, "elo_only", False):
+            themes = None
+            ratings = torch.empty(args.batch_size, device=device).uniform_(args.rating_min, args.rating_max)
+            themes_one_hot = torch.zeros((total_batch_size, 1), device=device)
+            scaled_ratings = scale_ratings(ratings).to(device=device, dtype=torch.float32)
+            scaled_ratings = scaled_ratings.repeat_interleave(args.group_size, dim=0)
+            ratings = ratings.repeat_interleave(args.group_size, dim=0)
+        elif config.use_context:
             themes, ratings = generate_random_themes(args.batch_size, lichess_distribution=args.lichess_distribution)
             ratings = ratings.to(device=device, dtype=torch.float32)
             themes_one_hot = torch.from_numpy(theme_preprocessor.transform(themes)).to(device=device, dtype=torch.float32)
@@ -476,12 +511,12 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
                 alpha_s = torch.ones_like(alpha_s)
 
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                logits = model(x_t, themes_one_hot if config.use_context else None, scaled_ratings if config.use_context else None)
+                logits = model(x_t, themes_one_hot if uses_themes(config) else None, scaled_ratings if config.use_context else None)
             model_log_probs = F.log_softmax(logits / args.temperature, dim=2)
             model_probs = torch.exp(model_log_probs)
 
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                ref_logits = ref_model(x_t, themes_one_hot if config.use_context else None, scaled_ratings if config.use_context else None)
+                ref_logits = ref_model(x_t, themes_one_hot if uses_themes(config) else None, scaled_ratings if config.use_context else None)
             ref_log_probs = F.log_softmax(ref_logits / args.temperature, dim=2)
 
             log_p_unmask = torch.log(alpha_s - alpha_t) - torch.log(1.0 - alpha_t + 1e-13)
@@ -522,7 +557,7 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
             del log_p_unmask, log_p_mask, log_p_mask_tensor, log_probs, sampled_tokens, mask
 
         rewards = torch.zeros((total_batch_size, args.steps), dtype=torch.float32, device=device)
-        rewards[:, -1] = get_reward(x_t, total_entropy.cpu(), config, step, themes_one_hot if config.use_context else None, ratings if config.use_context else None)
+        rewards[:, -1] = get_reward(x_t, total_entropy.cpu(), config, step, themes_one_hot if uses_themes(config) else None, ratings if config.use_context else None)
         
         returns = torch.zeros_like(rewards)
         running_return = torch.zeros(total_batch_size, dtype=torch.float32, device=device)
@@ -582,7 +617,7 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                 logits = model(
                     x_t_batch,
-                    themes_batch if config.use_context else None,
+                    themes_batch if uses_themes(config) else None,
                     ratings_batch if config.use_context else None,
                     checkpoint_activations=args.checkpoint_activations
                 )
@@ -604,7 +639,7 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                         ref_logits = ref_model(
                             x_t_batch,
-                            themes_batch if config.use_context else None,
+                            themes_batch if uses_themes(config) else None,
                             ratings_batch if config.use_context else None,
                             checkpoint_activations=args.checkpoint_activations
                         )
@@ -711,7 +746,14 @@ if __name__ == "__main__":
     parser.add_argument("--group_size", type=int, default=4)
     parser.add_argument("--lichess_distribution", action="store_true", help="Use Lichess theme distribution instead of custom theme distribution")
     parser.add_argument("--condition_on_move", action="store_true", help="Sample random partial move and condition generation on it")
+    parser.add_argument("--lam_elo", type=float, default=10.0, help="Weight of the rating-alignment reward")
+    parser.add_argument("--elo_sigma", type=float, default=150.0, help="Gaussian kernel width (rating points)")
+    parser.add_argument("--rating_predictor", type=str, default=None, help="'puzzlenet' or a saved callable (fens, pvs) -> unscaled rating")
+    parser.add_argument("--rating_min", type=float, default=600.0)
+    parser.add_argument("--rating_max", type=float, default=2800.0)
     args = parser.parse_args()
+
+    LAM_ELO, ELO_SIGMA = args.lam_elo, args.elo_sigma
 
 
     cpu_count = int(os.environ.get("SLURM_CPUS_PER_TASK")) * int(os.environ.get("SLURM_NTASKS")) - 2
@@ -735,6 +777,15 @@ if __name__ == "__main__":
         checkpoint = reference_checkpoint
 
     config = checkpoint["config"]
+
+    if args.rating_predictor is not None:
+        if args.rating_predictor == "puzzlenet":
+            from puzzlenet_reward import PuzzleNetRating      # needs PUZZLENET_REPO set
+            RATING_PREDICTOR = PuzzleNetRating()
+        else:
+            RATING_PREDICTOR = torch.load(args.rating_predictor, map_location=device, weights_only=False)
+    assert not getattr(config, "elo_only", False) or RATING_PREDICTOR is not None or args.lam_elo == 0.0, \
+        "elo_only RL needs --rating_predictor (or --lam_elo 0)"
 
     buffer_folder = "rl_themes" if config.use_context else "rl"
     buffer = ReplayBuffer(capacity, base_path / "dataset" / buffer_folder)
