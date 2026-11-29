@@ -24,7 +24,7 @@ set -euo pipefail
 
 RUN_NAME=elo_only_sft
 N_STEPS=200000           # set from your measured throughput and GPU-hour budget; use the same for the theme baseline
-SAVE_INTERVAL=10000      # checkpoints are ~3 GB each on the shared course quota: delete old ones
+SAVE_INTERVAL=25000
 RESUME=""                # e.g. RESUME="--checkpoint_name model_0100000.pt"
 # Batch 1024 is split over 4 GPUs (256 each). If that runs out of memory on 40 GB A100s, set 2 (same effective batch).
 GRAD_ACCUM_STEPS=1
