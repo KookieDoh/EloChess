@@ -189,7 +189,8 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
     move_matches = torch.zeros(batch_size, dtype=bool)
     cp_losses = torch.full((batch_size,), float("nan"), dtype=torch.float32)
     # themes_match = torch.zeros(batch_size, dtype=bool)
-    themes_match = torch.zeros(batch_size, dtype=bool) if config.use_context else torch.ones(batch_size, dtype=bool)
+    use_theme_conditioning = config.use_context and not getattr(config, "elo_only", False)
+    themes_match = torch.zeros(batch_size, dtype=bool) if use_theme_conditioning else torch.ones(batch_size, dtype=bool)
     extra_theme_counts = torch.zeros(batch_size, dtype=torch.float32)
     # rating_penalty = torch.zeros(batch_size, dtype=torch.float32)
 
@@ -262,7 +263,7 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         inter_batch_fen_dist[i], inter_batch_pv_dist[i], inter_batch_abstracted_pv_dist[i] = inter_batch_distances(fen, pv, sampled_fens, sampled_pvs)
 
         generation_themes = generation_themes_list[i]
-        if config.use_context and themes[i] is not None:
+        if use_theme_conditioning and themes[i] is not None:
             themes_match[i] = theme_reward(themes[i], generation_themes)
             extra_theme_counts[i] = count_extra_themes(themes[i], generation_themes)
 
@@ -343,9 +344,11 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
 
     effective_move_match = move_matches if config.predict_moves else torch.ones(batch_size, dtype=torch.bool)
     rewards = torch.zeros(batch_size, dtype=torch.float32)
-    # positive_rewards = 1.0 + 20 * counter_intuitive_values
-    positive_rewards = 1.0 + 20.0 * counter_intuitive_values + torch.where(counter_intuitive_solution, 3.0, 0.0) + torch.where(effective_move_match, 0.5, 0.0)
-    rewards = torch.where(legal_position & pass_diversity_filtering & piece_counts & themes_match & unique_solution, positive_rewards, rewards)
+    positive_rewards = 1.0 + 20 * counter_intuitive_values
+    # Below is what was originally in the repo, but the +3.5 bonus for 
+    # counter-intuitive move-match isn't described in the paper, so I removed it (may add back in later)
+    #positive_rewards = 1.0 + 20.0 * counter_intuitive_values + torch.where(counter_intuitive_solution, 3.0, 0.0) + torch.where(effective_move_match, 0.5, 0.0)
+    rewards = torch.where(legal_position & pass_diversity_filtering & piece_counts & themes_match & effective_move_match & unique_solution, positive_rewards, rewards)
     # rewards = torch.where(legal_position & pass_diversity_filtering & piece_counts & themes_match & effective_move_match & unique_solution & (counter_intuitive_values > 0.0), 1.0, rewards)
     rewards = torch.where(~legal_position, -2.0, rewards)
     rewards = rewards.to(torch.float32)

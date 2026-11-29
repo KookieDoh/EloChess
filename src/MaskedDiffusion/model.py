@@ -45,7 +45,8 @@ class MaskedDiffusion(nn.Module):
 
         self.FEN_embedding = nn.Embedding(config.n_tokens + 1, config.embed_dim)  # one additional mask token
         if config.use_context:
-            self.theme_embedding = nn.Linear(config.n_themes, config.embed_dim, bias=False)
+            if not getattr(config, "elo_only", False):
+                self.theme_embedding = nn.Linear(config.n_themes, config.embed_dim, bias=False)
             self.ratings_embedding = nn.Linear(config.rating_dim, config.embed_dim, bias=True)
             # this is for classifier-free guidance, here is some null embedding for Elo
             self.null_elo_embedding = nn.Parameter(torch.zeros(1, 1, config.embed_dim))
@@ -63,21 +64,19 @@ class MaskedDiffusion(nn.Module):
 
         if self.config.use_context:
             # when we do Elo-only SFT with (pos, elo) pairs we should not do theme conditioning
-            if getattr(self.config, "elo_only", False):
-                theme_tokens = torch.zeros(tokens.shape[0], self.config.n_themes, device=tokens.device, dtype=self.theme_embedding.weight.dtype)
-            context = self.theme_embedding(theme_tokens).unsqueeze(1)
             emb_ratings = self.ratings_embedding(ratings.unsqueeze(1)).unsqueeze(1)
             # drop_elo is a tensor that has false when we do use the target Elo embedding, and true when we replace the
             # target with the null embedding (self.null_elo_embedding)
             if drop_elo is not None:
                 # replace selected ratings with null embeddings according to drop_elo
                 emb_ratings = torch.where(drop_elo[:, None, None], self.null_elo_embedding.to(emb_ratings.dtype), emb_ratings)
-                context = torch.cat([context, emb_ratings], dim=1)
-            # the following lines are what was originally here, we essentially use the same thing above except we check if we're doing
-            # Elo-only SFT and we also prep the null embeddings for classifier-free guidancd
-            # context = self.theme_embedding(theme_tokens).unsqueeze(1)
-            # emb_ratings = self.ratings_embedding(ratings.unsqueeze(1)).unsqueeze(1)
-            # context = torch.cat([context, emb_ratings], dim=1)
+            if getattr(self.config, "elo_only", False):
+                context=emb_ratings
+            else:
+                # Changed this so that the theme tokens are only prepended to the context
+                # if we're doing theme conditioning (earlier it was zeroed out and then appended)
+                emb_themes = self.theme_embedding(theme_tokens).unsqueeze(1)
+                context = torch.cat([emb_themes, emb_ratings], dim=1)
         else:
             context = None
 

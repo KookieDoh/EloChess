@@ -75,6 +75,7 @@ def main():
     pretrained = torch.load(args.pretrained_checkpoint, map_location="cpu", weights_only=False)
     config = copy.deepcopy(pretrained["config"])
     # then we override the settings that are relevant to the Elo SFT training
+    config.use_context=True
     config.elo_only=True
     config.lr = args.lr
     config.n_steps = args.n_steps
@@ -166,6 +167,8 @@ def main():
         while key.startswith(("module.", "_orig_mod.")):
             key = key.split(".", 1)[1]
         state_dict[key] = value
+    if config.elo_only:
+        state_dict.pop("theme_embedding.weight", None)
     missing, unexpected = model.load_state_dict(
         state_dict,
         strict=False
