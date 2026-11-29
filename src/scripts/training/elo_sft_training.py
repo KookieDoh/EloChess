@@ -60,6 +60,7 @@ def main():
     parser.add_argument("--batch_size", type=int, default=1024)
     parser.add_argument("--predict_moves", action="store_true")
     parser.add_argument("--dataset_dir", type=str, default="with_best_move", help="folder under src/dataset/ holding trainset.pt and testset.pt")
+    parser.add_argument("--grad_accum_steps", type=int, default=1, help="split each batch into this many micro-batches: same effective batch size, less GPU memory")
 
     args = parser.parse_args()
     distributed = args.distributed
@@ -147,8 +148,10 @@ def main():
     validationsampler = DistributedSampler(testset, shuffle=True, rank=rank, num_replicas=world_size) if distributed else None
     assert config.batch_size % world_size == 0
     local_batch_size = config.batch_size // world_size
+    assert local_batch_size % args.grad_accum_steps == 0, "per-GPU batch size must be divisible by --grad_accum_steps"
     trainloader = DataLoader(trainset, batch_size=local_batch_size, shuffle=not distributed, sampler=trainsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
-    validationloader = DataLoader(testset, batch_size=8 * local_batch_size, shuffle=not distributed, sampler=validationsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
+    # validation runs without gradients, but scale it down with the micro-batch size too so it fits in memory
+    validationloader = DataLoader(testset, batch_size=8 * local_batch_size // args.grad_accum_steps,shuffle=not distributed, sampler=validationsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
 
     # ====================== MODEL ======================
     model = MaskedDiffusion(config)  # elo_only=True: no theme_embedding is created
@@ -395,11 +398,19 @@ def main():
 
             optimizer.zero_grad()
 
-            if config.use_context:
-                loss = compute_loss(model, fen, move, theme, rating)
-            else:
-                loss = compute_loss(model, fen, move, None, None)
-            loss.mean().backward()
+            # Gradient accumulation: split the batch into micro-batches to save GPU memory. Each micro-batch's
+            # loss is summed and divided by the FULL batch size, so the gradient equals loss.mean() over the
+            # full batch (same update as without accumulation).
+            loss_parts = []
+            for fen_mb, move_mb, theme_mb, rating_mb in zip(fen.chunk(args.grad_accum_steps), move.chunk(args.grad_accum_steps),
+                                                            theme.chunk(args.grad_accum_steps), rating.chunk(args.grad_accum_steps)):
+                if config.use_context:
+                    loss_mb = compute_loss(model, fen_mb, move_mb, theme_mb, rating_mb)
+                else:
+                    loss_mb = compute_loss(model, fen_mb, move_mb, None, None)
+                (loss_mb.sum() / len(fen)).backward()
+                loss_parts.append(loss_mb.detach())
+            loss = torch.cat(loss_parts)
 
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
