@@ -35,6 +35,7 @@ def main():
     parser.add_argument("--run_name", type=str, default=None)
     parser.add_argument("--n_evaluation_positions", type=int, default=50000)
     parser.add_argument("--evaluation_interval", type=int, default=100_000)
+    parser.add_argument("--dataset_dir", type=str, default="with_best_move", help="folder under src/dataset/ holding trainset.pt and testset.pt")
     args = parser.parse_args()
     distributed = args.distributed
     continue_from_checkpoint = args.checkpoint_name != None
@@ -110,8 +111,8 @@ def main():
 
     # ====================== DATASET ======================
     dataset_path = base_path / "dataset"
-    trainset = torch.load(dataset_path / "with_best_move" / "trainset.pt", weights_only=False, map_location="cpu")
-    testset = torch.load(dataset_path / "with_best_move" / "testset.pt", weights_only=False, map_location="cpu")
+    trainset = torch.load(dataset_path / args.dataset_dir / "trainset.pt", weights_only=False, map_location="cpu")
+    testset = torch.load(dataset_path / args.dataset_dir / "testset.pt", weights_only=False, map_location="cpu")
     trainsampler = DistributedSampler(trainset, shuffle=True, rank=rank, num_replicas=world_size) if distributed else None
     validationsampler = DistributedSampler(testset, shuffle=True, rank=rank, num_replicas=world_size) if distributed else None
     assert config.batch_size % world_size == 0

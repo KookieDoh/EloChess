@@ -1,17 +1,15 @@
 """
-This is a direct copy of supervised_training.py (in the same directory), but for our Elo-specific SFT 
-round. The main things that are different is that we add some arguments:
-- a place to pass in the pretrained checkpoint (mentioned in the paper, but we need to run this ourselves)
-- conditioning dropout value (which helps our SFT prepare for the classifier-free guidance -- see Config.py for more details)
-- learning rate (can be diff from pretrained, so we pass this in with some val)
-- max steps (can be diff from pretrained, so we pass this in with some val)
-- save_every (^)
-- batch_size (^)
+Elo-only counterpart of supervised_training.py (in the same directory). Like the original, it trains the
+masked diffusion model from scratch on the Lichess puzzle dataset, but conditions only on the puzzle rating
+(config.elo_only=True, so no theme embedding is created or used). This matches the original pipeline
+(supervised from scratch -> RL), with Elo conditioning in place of theme + rating conditioning.
 
-and
-- loads in pretrained model
-- includes conditioning dropout in the loss function
-- modify forward pass to include drop_elo which tells the model when to use the null elo embedding for CFG
+Differences from supervised_training.py:
+- config.elo_only=True (rating is the only cross-attention context token)
+- conditioning dropout (--cond_drop): with that probability the rating embedding is replaced by a learned null
+  embedding, so the model also learns the unconditional distribution (prep for classifier-free guidance; see Config.py)
+- drop_elo is passed to the forward pass to tell the model when to use the null Elo embedding
+- lr, n_steps, save_interval, batch_size and predict_moves are command-line arguments instead of hardcoded
 """
 
 import sys
@@ -43,8 +41,6 @@ from joblib import Parallel, delayed
 from chess.engine import SimpleEngine
 from metrics.themes import legal, get_unique_puzzle_from_fen, counter_intuitive
 
-import copy
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--distributed", action="store_true")
@@ -52,12 +48,18 @@ def main():
     parser.add_argument("--run_name", type=str, default=None)
     parser.add_argument("--n_evaluation_positions", type=int, default=50000)
     parser.add_argument("--evaluation_interval", type=int, default=100_000)
-    parser.add_argument("--pretrained_checkpoint", type=str, required=True)
+    # parser.add_argument("--cond_drop", type=float, default=0.1)
+    # parser.add_argument("--lr", type=float, default=1e-5)
+    # parser.add_argument("--n_steps", type=int, default=10000)
+    # parser.add_argument("--save_interval", type=int, default=1000)
+    # parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--cond_drop", type=float, default=0.1)
-    parser.add_argument("--lr", type=float, default=1e-5)
-    parser.add_argument("--n_steps", type=int, default=10000)
-    parser.add_argument("--save_interval", type=int, default=1000)
-    parser.add_argument("--batch_size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=3e-4) # used by supervised_training.py
+    parser.add_argument("--n_steps", type=int, default=2_000_000)
+    parser.add_argument("--save_interval", type=int, default=100_000)
+    parser.add_argument("--batch_size", type=int, default=1024)
+    parser.add_argument("--predict_moves", action="store_true")
+    parser.add_argument("--dataset_dir", type=str, default="with_best_move", help="folder under src/dataset/ holding trainset.pt and testset.pt")
 
     args = parser.parse_args()
     distributed = args.distributed
@@ -70,23 +72,19 @@ def main():
         run_name = datetime.now().strftime("%Y%m%d-%H%M%S")
     logging_path = base_path / "runs" / "supervised" / run_name
 
-    # load checkpoint and configuration for the pretrained model (this is new, but basically similar to the existing
-    # loading of the checkpoint)
-    pretrained = torch.load(args.pretrained_checkpoint, map_location="cpu", weights_only=False)
-    config = copy.deepcopy(pretrained["config"])
-    # then we override the settings that are relevant to the Elo SFT training
-    config.use_context=True
-    config.elo_only=True
-    config.lr = args.lr
-    config.n_steps = args.n_steps
-    config.save_interval = args.save_interval
-    config.cond_drop = args.cond_drop
-    if args.batch_size is not None:
-        config.batch_size = args.batch_size
-
-    # ====================== LOAD CHECKPOINT ======================
+    # ====================== LOAD CHECKPOINT AND CONFIG ======================
+    # Trained from scratch like supervised_training.py; when resuming, the config comes from the checkpoint
     if continue_from_checkpoint:
         checkpoint = torch.load(logging_path / args.checkpoint_name, map_location="cpu", weights_only=False)
+        config = checkpoint["config"]
+    else:
+        config = Config(
+            train_logging_interval=10, validation_interval=10_000,
+            n_steps=args.n_steps, save_interval=args.save_interval,
+            batch_size=args.batch_size, lr=args.lr,
+            predict_moves=args.predict_moves,
+            use_context=True, elo_only=True, cond_drop=args.cond_drop,
+        )
 
     # ====================== DEVICE ======================
     if distributed:
@@ -110,13 +108,6 @@ def main():
     device_type = "cuda" if device.startswith("cuda") else "cpu"
     device = torch.device(device)
 
-    # ====================== CONFIG ======================
-    # if continue_from_checkpoint:
-    #     config = checkpoint["config"]
-    #     config.n_steps = 2_000_000
-    # else:
-    #     config = Config(train_logging_interval=10, validation_interval=10_000, n_steps=2_000_000, save_interval=100_000, batch_size=1024, predict_moves=False)
-        
     # ====================== SEED AND PRECISION ======================
     torch.manual_seed(rank)
     if torch.cuda.is_available():
@@ -142,14 +133,16 @@ def main():
                 "batch_size": config.batch_size,
                 "n_steps": config.n_steps,
                 "use_context": config.use_context,
+                "elo_only": config.elo_only,
+                "cond_drop": config.cond_drop,
             }
             with open(logging_path / "config.yml", "w") as f:
                 yaml.dump(hparams, f)
 
     # ====================== DATASET ======================
     dataset_path = base_path / "dataset"
-    trainset = torch.load(dataset_path / "with_best_move" / "trainset.pt", weights_only=False, map_location="cpu")
-    testset = torch.load(dataset_path / "with_best_move" / "testset.pt", weights_only=False, map_location="cpu")
+    trainset = torch.load(dataset_path / args.dataset_dir / "trainset.pt", weights_only=False, map_location="cpu")
+    testset = torch.load(dataset_path / args.dataset_dir / "testset.pt", weights_only=False, map_location="cpu")
     trainsampler = DistributedSampler(trainset, shuffle=True, rank=rank, num_replicas=world_size) if distributed else None
     validationsampler = DistributedSampler(testset, shuffle=True, rank=rank, num_replicas=world_size) if distributed else None
     assert config.batch_size % world_size == 0
@@ -158,26 +151,7 @@ def main():
     validationloader = DataLoader(testset, batch_size=8 * local_batch_size, shuffle=not distributed, sampler=validationsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
 
     # ====================== MODEL ======================
-    model = MaskedDiffusion(config)
-    # load the pretrained weights. Note that this code was generated with AI assistance since it is not 
-    # too critical or time effective to understand the format of the pretrained model to extract stuff from (from
-    # the initialization of state_dict to the assert not unexpected line)
-    state_dict = {}
-    for key, value in pretrained["model"].items():
-        while key.startswith(("module.", "_orig_mod.")):
-            key = key.split(".", 1)[1]
-        state_dict[key] = value
-    if config.elo_only:
-        state_dict.pop("theme_embedding.weight", None)
-    missing, unexpected = model.load_state_dict(
-        state_dict,
-        strict=False
-    )
-    print("Missing keys:", missing)
-    print("Unexpected keys:", unexpected)
-    assert set(missing) == {"null_elo_embedding"}
-    assert not unexpected
-            
+    model = MaskedDiffusion(config)  # elo_only=True: no theme_embedding is created
     if continue_from_checkpoint:
         state_dict = {k.removeprefix("module.").removeprefix("_orig_mod."): v for k, v in checkpoint["model"].items()}
         model.load_state_dict(state_dict)
@@ -484,6 +458,8 @@ def main():
             "save_interval": config.save_interval,
             "n_validation_generations": config.n_validation_generations,
             "use_context": config.use_context,
+            "elo_only": config.elo_only,
+            "cond_drop": config.cond_drop,
         }, {
             "validation_loss": validation_loss
         })

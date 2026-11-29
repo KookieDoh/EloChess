@@ -325,8 +325,8 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         # (entropy > np.log(args.steps) + 0.35)  # 0.6
     )
     # pass_diversity_filtering = torch.ones(batch_size, dtype=bool)
-
-    gate = legal_position & pass_diversity_filtering & piece_counts & themes_match & unique_solution
+    effective_move_match = move_matches if config.predict_moves else torch.ones(batch_size, dtype=torch.bool)
+    gate = legal_position & pass_diversity_filtering & piece_counts & themes_match & effective_move_match & unique_solution
     if RATING_PREDICTOR is not None and ratings is not None and gate.any():
         gate_idx = gate.nonzero().flatten().tolist()
         # predictor takes (fens, solution lines): the Stockfish PV already computed above
@@ -369,10 +369,10 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         components["counter_intuitive_values_max_given_unique_and_theme"] = counter_intuitive_values[is_valid & themes_match].max().item()
         components["counter_intuitive_values_given_unique_and_theme"] = counter_intuitive_values[is_valid & themes_match].mean().item()
 
-    effective_move_match = move_matches if config.predict_moves else torch.ones(batch_size, dtype=torch.bool)
+    
     rewards = torch.zeros(batch_size, dtype=torch.float32)
-    # positive_rewards = 1.0 + 20 * counter_intuitive_values
-    positive_rewards = 1.0 + 20.0 * counter_intuitive_values + torch.where(counter_intuitive_solution, 3.0, 0.0) + torch.where(effective_move_match, 0.5, 0.0)
+    positive_rewards = 1.0 + 20 * counter_intuitive_values
+    # positive_rewards = 1.0 + 20.0 * counter_intuitive_values + torch.where(counter_intuitive_solution, 3.0, 0.0) + torch.where(effective_move_match, 0.5, 0.0)
     positive_rewards = positive_rewards + LAM_ELO * r_rating
     rewards = torch.where(gate, positive_rewards, rewards)
     # rewards = torch.where(legal_position & pass_diversity_filtering & piece_counts & themes_match & effective_move_match & unique_solution & (counter_intuitive_values > 0.0), 1.0, rewards)
@@ -788,8 +788,23 @@ if __name__ == "__main__":
     assert not getattr(config, "elo_only", False) or RATING_PREDICTOR is not None or args.lam_elo == 0.0, \
         "elo_only RL needs --rating_predictor (or --lam_elo 0)"
 
-    buffer_folder = "rl_themes" if config.use_context else "rl"
-    buffer = ReplayBuffer(capacity, base_path / "dataset" / buffer_folder)
+    # Elo-only runs get their own buffer so they don't share puzzles (or diversity references) with theme runs
+    if getattr(config, "elo_only", False):
+        buffer_folder = "rl_elo"
+    elif config.use_context:
+        buffer_folder = "rl_themes"
+    else:
+        buffer_folder = "rl"
+    buffer_path = base_path / "dataset" / buffer_folder
+    # get_reward samples 2000 puzzles from the buffer each step, so a new buffer must start pre-filled.
+    # Seed rl_elo from the Lichess-initialized "rl" buffer (real puzzles with real ratings) the first time.
+    if buffer_folder == "rl_elo" and not (buffer_path / "metadata.json").exists():
+        import shutil
+        seed_path = base_path / "dataset" / "rl"
+        assert (seed_path / "metadata.json").exists(), \
+            f"{seed_path} not found: run initialize_replay_buffer_with_lichess.py first to seed the Elo buffer"
+        shutil.copytree(seed_path, buffer_path, dirs_exist_ok=True)
+    buffer = ReplayBuffer(capacity, buffer_path)
 
     model = MaskedDiffusion(config)
     state_dict = {k.removeprefix("module.").removeprefix("_orig_mod."): v for k, v in checkpoint["model"].items()}
