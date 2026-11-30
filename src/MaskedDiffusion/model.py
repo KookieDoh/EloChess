@@ -89,6 +89,18 @@ class MaskedDiffusion(nn.Module):
         logits = self.classifier(x)
         return logits
 
+    def guided_logits(self, tokens, theme_tokens=None, ratings=None, guidance_scale=1.0):
+        scale = float(guidance_scale)
+        if scale == 1.0: return self(tokens, theme_tokens, ratings)
+        if not self.config.use_context: raise ValueError("Conditioning needs to be enabled for CFG to run")
+        if ratings is None: raise ValueError("CFG needs ratings tensor")
+
+        drop_all = torch.ones(tokens.shape[0], dtype=torch.bool, device=tokens.device)
+        null_logits = self(tokens, theme_tokens, ratings, drop_elo=drop_all)
+        if scale == 0.0: return null_logits
+        conditional_logits = self(tokens, theme_tokens, ratings)
+        return null_logits + scale * (conditional_logits - null_logits)
+
     def elbo_loss(self, t, logits, true_tokens, masked_tokens):
         weight = self.config.masking_schedule.get_weight(torch.as_tensor(t)).unsqueeze(1).to(logits.device)
         assert weight.ndim == 2
@@ -98,7 +110,7 @@ class MaskedDiffusion(nn.Module):
     
     @torch.compile
     @torch.no_grad()
-    def sample(self, theme_tokens=None, ratings=None, batch_size=1, steps=256, temperature=1.0, generate_move_last=True, compute_kl=False, compute_entropy=False, ref_model=None):
+    def sample(self, theme_tokens=None, ratings=None, batch_size=1, steps=256, temperature=1.0, generate_move_last=True, compute_kl=False, compute_entropy=False, ref_model=None, guidance_scale=1.0):
         if theme_tokens is not None:
             batch_size = len(theme_tokens)
             device = theme_tokens.device
@@ -132,7 +144,7 @@ class MaskedDiffusion(nn.Module):
                 if s == 0.0:
                     alpha_s = torch.ones_like(alpha_s)
                 
-                logits = self(tokens, theme_tokens, ratings) 
+                logits = self.guided_logits(tokens, theme_tokens, ratings, guidance_scale=guidance_scale)
                 probs = F.softmax(logits / temperature, dim=2)
                 
                 p_unmask = (alpha_s - alpha_t) / (1.0 - alpha_t + 1e-13)

@@ -36,6 +36,10 @@ parser.add_argument("--context_dataset", choices=["train", "test", "random"], de
 parser.add_argument("--generate_move_last", action="store_true")
 parser.add_argument("--n_fens", type=int, default=10_000)
 parser.add_argument("--batch_size", type=int, default=1024)
+parser.add_argument("--guidance_scale", type=float, default=1.0)
+parser.add_argument("--target_rating", type=float, default=None)
+parser.add_argument("--seed", type=int, default=None)
+parser.add_argument("--dataset_dir", default="with_best_move")
 args = parser.parse_args()
 
 distributed = False
@@ -65,7 +69,7 @@ else:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Mix rank into the seed to ensure different processes generate different puzzles
-initial_seed = torch.seed()
+initial_seed = args.seed if args.seed is not None else torch.seed()
 rank_seed = (initial_seed + rank) % (2**32)
 torch.manual_seed(rank_seed)
 random.seed(rank_seed)
@@ -76,6 +80,11 @@ base_path = Path("./src")
 checkpoint = torch.load(base_path / "runs" / args.run_type / args.run_name / args.checkpoint_name, map_location="cpu", weights_only=False)
 
 config = checkpoint["config"]
+if not config.use_context and (args.target_rating is not None or args.guidance_scale != 1.0):
+    raise ValueError("Target Elo and CFG require a conditioning-enabled checkpoint")
+if args.guidance_scale != 1.0 and not 0 < getattr(config, "cond_drop", 0.0) < 1:
+    raise ValueError("CFG requires a checkpoint trained with 0 < cond_drop < 1")
+fixed_elo = getattr(config, "elo_only", False) and args.target_rating is not None
 model = MaskedDiffusion(config)
 state_dict = {k.removeprefix("module.").removeprefix("_orig_mod."): v for k, v in checkpoint["model"].items()}
 model.load_state_dict(state_dict)
@@ -101,9 +110,9 @@ for _ in range(n_jobs):
     engine_pool.put(engine)
 
 if config.use_context:
-    if args.context_dataset in ["train", "test"]:
+    if args.context_dataset in ["train", "test"] and not fixed_elo:
         dataset_name = "trainset.pt" if args.context_dataset == "train" else "testset.pt"
-        dataset = torch.load(base_path / "dataset" / "with_best_move" / dataset_name, weights_only=False, map_location="cpu")
+        dataset = torch.load(base_path / "dataset" / args.dataset_dir / dataset_name, weights_only=False, map_location="cpu")
     else:
         dataset = None
 else:
@@ -141,7 +150,7 @@ def process_puzzle(fen_tokens, move_tokens, base_theme, base_rating, device):
                     existing_themes = cook(puzzle, engine)
                     entry["actual_themes"] = existing_themes
                     
-                    if config.use_context:
+                    if base_theme is not None:
                         entry["themes_match"] = theme_reward(base_theme, existing_themes)
         except Exception:
             try:
@@ -170,6 +179,7 @@ if distributed:
 else:
     local_output_path = output_path
 
+# Use a separate output filename for each guidance scale, target Elo, and seed.
 # Check existing lines if resuming
 existing_count = 0
 if local_output_path.exists():
@@ -207,7 +217,10 @@ try:
                 print(f"Iteration {iteration} / {total_iterations} (sampling GPU batch of size {current_batch_size})", flush=True)
             
             if config.use_context:
-                if args.context_dataset == "random":
+                if fixed_elo:
+                    themes_one_hot = None
+                    base_themes = None
+                elif args.context_dataset == "random":
                     themes, ratings = generate_random_themes(current_batch_size, lichess_distribution=False)
                     base_themes = themes
                     base_ratings = ratings.tolist()
@@ -225,6 +238,10 @@ try:
                     
                     themes_one_hot = sampled_themes.to(device=device, dtype=torch.float32)
                     scaled_ratings = sampled_ratings.to(device=device, dtype=torch.float32)
+                if args.target_rating is not None:
+                    ratings = torch.full((current_batch_size,), args.target_rating, device=device, dtype=torch.float32)
+                    scaled_ratings = scale_ratings(ratings)
+                    base_ratings = [args.target_rating] * current_batch_size
             else:
                 themes_one_hot = None
                 scaled_ratings = None
@@ -234,7 +251,7 @@ try:
             module = model.module if hasattr(model, "module") else model
             start = perf_counter()
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                tokens = module.sample(themes_one_hot, scaled_ratings, batch_size=current_batch_size, steps=args.steps, temperature=args.temperature, generate_move_last=args.generate_move_last)
+                tokens = module.sample(themes_one_hot, scaled_ratings, batch_size=current_batch_size, steps=args.steps, temperature=args.temperature, generate_move_last=args.generate_move_last, guidance_scale=args.guidance_scale)
             
             tokens_cpu = tokens.cpu()
             print(f"[Rank {rank}] GPU Sampling time: {perf_counter() - start:.4f}s", flush=True)
