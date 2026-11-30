@@ -168,12 +168,21 @@ def main():
     optimizer = AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     scheduler1 = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=1000)
     scheduler2 = CosineAnnealingLR(optimizer, T_max=config.n_steps, eta_min=0.1 * config.lr)
-    lr_scheduler = SequentialLR(optimizer, schedulers=[scheduler1, scheduler2], milestones=[1000], last_epoch=checkpoint["step"] if continue_from_checkpoint else -1)
+    lr_scheduler = SequentialLR(optimizer, schedulers=[scheduler1, scheduler2], milestones=[1000])
     if continue_from_checkpoint:
+        # Replay the schedule up to the checkpoint's step. Passing last_epoch to SequentialLR doesn't advance the
+        # schedulers inside it, so the cosine decay would restart from 0 on every resume.
+        for _ in range(checkpoint["step"]):
+            lr_scheduler.step()
+        scheduled_lrs = [group["lr"] for group in optimizer.param_groups]
         try:
             optimizer.load_state_dict(checkpoint["optimizer"])
         except Exception as e:
             pass
+        # Loading the optimizer also restores its saved lr, which is off-schedule in checkpoints from runs that were
+        # resumed before this fix. The cosine update builds on the current lr, so put the scheduled value back.
+        for group, scheduled_lr in zip(optimizer.param_groups, scheduled_lrs):
+            group["lr"] = scheduled_lr
 
     # ====================== LOSS FUNCTION ======================
     def compute_loss(model: MaskedDiffusion, fens, moves, themes=None, ratings=None, drop_elo=None):
