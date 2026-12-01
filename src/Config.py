@@ -50,6 +50,10 @@ class Config:
     # elo_only is false if it is the original unsupervised model and 
     # true if it is the elo-only SFT
     elo_only: bool = False
+
+    # theme_only is true for models that only use themes (no rating). If elo_only and theme_only are
+    # both false, the model uses themes and the rating, like the original.
+    theme_only: bool = False
     
     # cond_drop is conditioning dropout for classifier-free guidance, we randomly drop
     # with some probability the conditioning input with null so the model can learn both

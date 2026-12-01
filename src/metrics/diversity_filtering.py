@@ -185,6 +185,20 @@ class ReplayBuffer:
 
         return fens, pvs, themes, ratings
 
+    def state_dict(self):
+        n = self.size
+        return {"capacity": self.capacity, "ptr": self.ptr, "size": n, "fens": np.array(self.fens[:n]),
+                "pvs": np.array(self.pvs[:n]), "themes": np.array(self.themes[:n]), "ratings": np.array(self.ratings[:n])}
+
+    def load_state_dict(self, state):
+        if state["capacity"] != self.capacity:
+            raise ValueError(f"buffer capacity is {self.capacity}, but the saved one is {state['capacity']}")
+        n = state["size"]
+        self.fens[:n], self.pvs[:n] = state["fens"], state["pvs"]
+        self.themes[:n], self.ratings[:n] = state["themes"], state["ratings"]
+        self.ptr, self.size = state["ptr"], n
+        self.save_metadata()
+
     def save_metadata(self):
         with open(self.meta_path, "w") as f:
             json.dump({"ptr": self.ptr, "size": self.size}, f)

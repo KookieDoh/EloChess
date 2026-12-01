@@ -179,6 +179,8 @@ try:
         config = checkpoint["config"]
         if not config.use_context and (args.target_rating is not None or args.guidance_scale != 1.0):
             raise ValueError("Target Elo and CFG require a conditioning-enabled checkpoint")
+        if getattr(config, "theme_only", False) and args.target_rating is not None:
+            raise ValueError("Themes-only models don't use a target rating, so --target_rating has no effect on them")
         if args.guidance_scale != 1.0 and not 0 < getattr(config, "cond_drop", 0.0) < 1:
             raise ValueError("CFG requires a checkpoint trained with 0 < cond_drop < 1")
         fixed_elo = getattr(config, "elo_only", False) and args.target_rating is not None

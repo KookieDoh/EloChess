@@ -10,6 +10,9 @@ Differences from supervised_training.py:
   embedding, so the model also learns the unconditional distribution (prep for classifier-free guidance; see Config.py)
 - drop_elo is passed to the forward pass to tell the model when to use the null Elo embedding
 - lr, n_steps, save_interval, batch_size and predict_moves are command-line arguments instead of hardcoded
+
+Use --conditioning to train the comparison models with the same code and settings: "elo" (default, rating only),
+"theme" (themes only) or "theme_elo" (themes and rating, like the original).
 """
 
 import sys
@@ -54,6 +57,7 @@ def main():
     # parser.add_argument("--save_interval", type=int, default=1000)
     # parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--cond_drop", type=float, default=0.1)
+    parser.add_argument("--conditioning", choices=["elo", "theme", "theme_elo"], default="elo", help="inputs the model uses: rating, themes, or both")
     parser.add_argument("--lr", type=float, default=3e-4) # used by supervised_training.py
     parser.add_argument("--n_steps", type=int, default=2_000_000)
     parser.add_argument("--save_interval", type=int, default=100_000)
@@ -68,6 +72,8 @@ def main():
     parser.add_argument("--require_cfg", action="store_true")
 
     args = parser.parse_args()
+    if args.conditioning == "theme" and args.cond_drop != 0:
+        parser.error("--conditioning theme needs --cond_drop 0, because --cond_drop only drops the rating")
     distributed = args.distributed
     continue_from_checkpoint = args.checkpoint_name != None
 
@@ -83,13 +89,20 @@ def main():
     if continue_from_checkpoint:
         checkpoint = torch.load(logging_path / args.checkpoint_name, map_location="cpu", weights_only=False)
         config = checkpoint["config"]
+        if getattr(config, "elo_only", False):
+            saved_conditioning = "elo"
+        else:
+            saved_conditioning = "theme" if getattr(config, "theme_only", False) else "theme_elo"
+        if saved_conditioning != args.conditioning:
+            parser.error(f"this run uses --conditioning {saved_conditioning}, not {args.conditioning}. Use a new --run_name to change it")
     else:
         config = Config(
             train_logging_interval=10, validation_interval=10_000,
             n_steps=args.n_steps, save_interval=args.save_interval,
             batch_size=args.batch_size, lr=args.lr,
             predict_moves=args.predict_moves,
-            use_context=True, elo_only=True, cond_drop=args.cond_drop,
+            use_context=True, elo_only=args.conditioning == "elo", theme_only=args.conditioning == "theme",
+            cond_drop=args.cond_drop,
         )
 
     if args.require_cfg and not (config.use_context and getattr(config, "elo_only", False) and 0 < config.cond_drop < 1):
@@ -143,6 +156,7 @@ def main():
                 "n_steps": config.n_steps,
                 "use_context": config.use_context,
                 "elo_only": config.elo_only,
+                "theme_only": config.theme_only,
                 "cond_drop": config.cond_drop,
             }
             with open(logging_path / "config.yml", "w") as f:
@@ -162,7 +176,7 @@ def main():
     validationloader = DataLoader(testset, batch_size=args.validation_batch_size or 8 * local_batch_size // args.grad_accum_steps,shuffle=not distributed, sampler=validationsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
 
     # ====================== MODEL ======================
-    model = MaskedDiffusion(config)  # elo_only=True: no theme_embedding is created
+    model = MaskedDiffusion(config)  # only creates the embeddings this kind of conditioning needs
     if continue_from_checkpoint:
         state_dict = {k.removeprefix("module.").removeprefix("_orig_mod."): v for k, v in checkpoint["model"].items()}
         model.load_state_dict(state_dict)
@@ -494,6 +508,7 @@ def main():
             "n_validation_generations": config.n_validation_generations,
             "use_context": config.use_context,
             "elo_only": config.elo_only,
+            "theme_only": config.theme_only,
             "cond_drop": config.cond_drop,
         }, {
             "validation_loss": validation_loss

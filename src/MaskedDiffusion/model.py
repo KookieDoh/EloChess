@@ -47,9 +47,10 @@ class MaskedDiffusion(nn.Module):
         if config.use_context:
             if not getattr(config, "elo_only", False):
                 self.theme_embedding = nn.Linear(config.n_themes, config.embed_dim, bias=False)
-            self.ratings_embedding = nn.Linear(config.rating_dim, config.embed_dim, bias=True)
-            # this is for classifier-free guidance, here is some null embedding for Elo
-            self.null_elo_embedding = nn.Parameter(torch.zeros(1, 1, config.embed_dim))
+            if not getattr(config, "theme_only", False):
+                self.ratings_embedding = nn.Linear(config.rating_dim, config.embed_dim, bias=True)
+                # this is for classifier-free guidance, here is some null embedding for Elo
+                self.null_elo_embedding = nn.Parameter(torch.zeros(1, 1, config.embed_dim))
         self.seq_length = config.fen_length + (config.move_length if config.predict_moves else 0)
         self.positional_embedding = nn.Embedding(self.seq_length, config.embed_dim)
 
@@ -62,7 +63,10 @@ class MaskedDiffusion(nn.Module):
         pos = torch.arange(0, self.seq_length, dtype=torch.long, device=tokens.device)
         x = self.positional_embedding(pos) + self.FEN_embedding(tokens)
 
-        if self.config.use_context:
+        if self.config.use_context and getattr(self.config, "theme_only", False):
+            if drop_elo is not None: raise ValueError("Themes-only models have no rating to drop")
+            context = self.theme_embedding(theme_tokens).unsqueeze(1)  # the rating is ignored
+        elif self.config.use_context:
             # when we do Elo-only SFT with (pos, elo) pairs we should not do theme conditioning
             emb_ratings = self.ratings_embedding(ratings.unsqueeze(1)).unsqueeze(1)
             # drop_elo is a tensor that has false when we do use the target Elo embedding, and true when we replace the

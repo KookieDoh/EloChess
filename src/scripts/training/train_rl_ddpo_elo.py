@@ -12,16 +12,15 @@ from torch.utils.data import TensorDataset, DataLoader
 from torch.utils.tensorboard import SummaryWriter
 import chess
 from chess.engine import SimpleEngine, Limit
-from chess import svg
-import cairosvg
-from PIL import Image, ImageDraw
-import io
 import numpy as np
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+import tempfile
 import threading
+from time import perf_counter
 
 base_path = Path("./src")
 
@@ -61,7 +60,26 @@ def log_metrics(total_loss, grad_norm, kl_divergence, clips, step, lr, reward=No
     if entropy is not None:
         writer.add_scalar("Loss/Entropy", entropy, step)
 
+stockfish_failures = []
+
 def get_stockfish_data(fen, model_move):
+    """Analyze one position. If Stockfish fails, restart it and count the position as having no unique solution."""
+    try:
+        return analyze_position(fen, model_move)
+    except Exception as e:
+        old_engine = thread_local.engine
+        with engines_lock:
+            stockfish_failures.append(f"{fen}: {type(e).__name__}: {e}")
+            if old_engine in engines:
+                engines.remove(old_engine)
+        try:
+            old_engine.close()
+        except Exception:
+            pass
+        init_worker()
+        return None, None, None, None, False, 0.0, []
+
+def analyze_position(fen, model_move):
     if fen is None: return None, None, None, None, False, 0.0, []
     if not legal(fen): return None, None, None, None, False, 0.0, []
     stockfish = thread_local.engine
@@ -171,8 +189,8 @@ def save_board(
         pass
 
 # ---- Elo / Glicko-2 conditioning additions -------------------------------------------------
-LAM_ELO = 10.0
-ELO_SIGMA = 150.0
+LAM_ELO = 2.0
+ELO_WIDTH = 500.0
 RATING_PREDICTOR = None   # callable: (fens, pvs) -> (N,) unscaled predicted rating (NaN on failure)
 
 
@@ -180,8 +198,9 @@ def uses_themes(config):
     return config.use_context and not getattr(config, "elo_only", False)
 
 
-def rating_reward(pred_rating, target_rating, sigma):
-    return torch.exp(-0.5 * ((pred_rating.float() - target_rating.float()) / sigma) ** 2)
+def rating_reward(pred_rating, target_rating, width):
+    # r_ELO = max(0, 1 - |predicted - target| / width)
+    return (1.0 - (pred_rating.float() - target_rating.float()).abs() / width).clamp(min=0.0)
 
 
 def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
@@ -226,8 +245,13 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         except:
             generations.append((None, None))
     
+    stockfish_failures.clear()
     try:
         results = list(executor.map(lambda p: get_stockfish_data(p[0], p[1]), generations))
+        if stockfish_failures:
+            print(f"WARNING: Stockfish failed on {len(stockfish_failures)}/{batch_size} positions, e.g. {stockfish_failures[0]}", flush=True)
+        if len(stockfish_failures) > batch_size / 4:
+            raise RuntimeError("Stockfish failed on more than a quarter of the positions, so the rewards can't be trusted")
         puzzles = [r[0] for r in results]
         best_moves = [r[1] for r in results]
         found_cp_losses = [r[2] for r in results]
@@ -334,7 +358,7 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
                                 [unique_batch_pvs[i] for i in gate_idx]).float().cpu()   # unscaled Glicko-2
         target = ratings.cpu().float()[gate]                                              # `ratings` is UNSCALED here
         pred_ratings[gate] = pred
-        r_rating[gate] = torch.nan_to_num(rating_reward(pred, target, ELO_SIGMA), nan=0.0)   # failed prediction -> 0
+        r_rating[gate] = torch.nan_to_num(rating_reward(pred, target, ELO_WIDTH), nan=0.0)   # failed prediction -> 0
     have_pred = RATING_PREDICTOR is not None and ratings is not None and gate.any()
     components = {
         "legal_rate": legal_position.float().mean().item(),
@@ -345,7 +369,7 @@ def get_reward(x_t, entropy, config, step, themes_tokens=None, ratings=None):
         "counter_intuitive_rate_given_unique": counter_intuitive_solution[is_valid].float().mean().item() if is_valid.any() else 0,
         "unique_and_counter_intuitive": unique_and_counter_intuitive.float().mean().item(),
         "piece_counts": piece_counts[legal_position].float().mean().item() if legal_position.any() else 0,
-        "themes_match_rate": themes_match[is_valid].float().mean().item() if is_valid.any() and config.use_context else 0,
+        "themes_match_rate": themes_match[is_valid].float().mean().item() if is_valid.any() and use_theme_conditioning else 0,
         "dist_inter_fen": inter_batch_fen_dist[is_valid].float().mean().item() if is_valid.any() else 0,
         "dist_intra_fen": intra_batch_fen_dist[is_valid].float().mean().item() if is_valid.any() else 0,
         "dist_inter_pv": inter_batch_pv_dist[is_valid].float().mean().item() if is_valid.any() else 0,
@@ -460,7 +484,13 @@ def entropy(log_probs, x_t, p_unmask, MASK_ID):
     # token_entropy = entropy_vocab * mask * p_unmask  # this has correct gradient, but not the correct value, as the constant term is omitted here.
     return token_entropy.sum(dim=1)
 
+def timestamp(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    return perf_counter()
+
 def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, step):
+    t_start = timestamp(device)
     with torch.no_grad():
         total_batch_size = args.batch_size * args.group_size
         x_t = torch.full((total_batch_size, model.seq_length), config.mask_token, dtype=torch.long, device=device)
@@ -477,6 +507,8 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
             ratings = ratings.repeat_interleave(args.group_size, dim=0)
         elif config.use_context:
             themes, ratings = generate_random_themes(args.batch_size, lichess_distribution=args.lichess_distribution)
+            if not args.lichess_distribution:  # use the same target ratings as Elo-only models
+                ratings = torch.empty(args.batch_size).uniform_(args.rating_min, args.rating_max)
             ratings = ratings.to(device=device, dtype=torch.float32)
             themes_one_hot = torch.from_numpy(theme_preprocessor.transform(themes)).to(device=device, dtype=torch.float32)
             scaled_ratings = scale_ratings(ratings).to(device=device, dtype=torch.float32)
@@ -558,8 +590,11 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
             del log_p_unmask, log_p_mask, log_p_mask_tensor, log_probs, sampled_tokens, mask
 
         rewards = torch.zeros((total_batch_size, args.steps), dtype=torch.float32, device=device)
+        t_generated = timestamp(device)
         rewards[:, -1] = get_reward(x_t, total_entropy.cpu(), config, step, themes_one_hot if uses_themes(config) else None, ratings if config.use_context else None)
         
+        t_scored = timestamp(device)
+
         returns = torch.zeros_like(rewards)
         running_return = torch.zeros(total_batch_size, dtype=torch.float32, device=device)
         
@@ -722,6 +757,11 @@ def train_ddpo(model, ref_model, optimizer, scheduler, config, device, args, ste
         reward=reward_val,
         entropy=total_entropy.mean().item(),
     )
+    t_end = timestamp(device)
+    seconds = {"generate": t_generated - t_start, "score": t_scored - t_generated, "update": t_end - t_scored}
+    for name, value in seconds.items():
+        writer.add_scalar(f"Seconds/{name}", value, step)
+    return reward_val, seconds
 
 
 if __name__ == "__main__":
@@ -729,11 +769,11 @@ if __name__ == "__main__":
     parser.add_argument("--run_name", type=str, required=True)
     parser.add_argument("--reference_path", type=str, required=True)
     parser.add_argument("--checkpoint_model", type=str, default=None)
-    parser.add_argument("--save_period", type=int, default=2000)
+    parser.add_argument("--save_period", type=int, default=250)
     parser.add_argument("--n_generations", type=int, default=20000)
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--n_artificial", type=int, default=4)
+    parser.add_argument("--n_artificial", type=int, default=0, help="Buffer puzzles for the supervised loss. Puzzles added during RL are labeled with their target rating, not their predicted one")
     parser.add_argument("--ppo_minibatch_size", type=int, default=4096)
     parser.add_argument("--checkpoint_activations", action="store_true", help="Use activation checkpointing to save GPU memory")
     parser.add_argument("--temperature", type=float, default=1.0)
@@ -747,23 +787,30 @@ if __name__ == "__main__":
     parser.add_argument("--group_size", type=int, default=4)
     parser.add_argument("--lichess_distribution", action="store_true", help="Use Lichess theme distribution instead of custom theme distribution")
     parser.add_argument("--condition_on_move", action="store_true", help="Sample random partial move and condition generation on it")
-    parser.add_argument("--lam_elo", type=float, default=10.0, help="Weight of the rating-alignment reward")
-    parser.add_argument("--elo_sigma", type=float, default=150.0, help="Gaussian kernel width (rating points)")
+    parser.add_argument("--lam_elo", type=float, default=2.0, help="Weight of the rating-alignment reward")
+    parser.add_argument("--elo_width", type=float, default=500.0, help="Rating error at which the Elo reward reaches 0")
     parser.add_argument("--rating_predictor", type=str, default=None, help="'puzzlenet' or a saved callable (fens, pvs) -> unscaled rating")
-    parser.add_argument("--rating_min", type=float, default=600.0)
-    parser.add_argument("--rating_max", type=float, default=2800.0)
+    parser.add_argument("--rating_min", type=float, default=800.0, help="Lowest target rating (not used with --lichess_distribution on theme models)")
+    parser.add_argument("--rating_max", type=float, default=2200.0, help="Highest target rating (not used with --lichess_distribution on theme models)")
+    parser.add_argument("--seed_buffer", type=str, default="src/dataset/rl_seed_buffer.json", help="Starting buffer from make_rl_seed_buffer.py (use the same one for every run you compare)")
     args = parser.parse_args()
 
-    LAM_ELO, ELO_SIGMA = args.lam_elo, args.elo_sigma
+    LAM_ELO, ELO_WIDTH = args.lam_elo, args.elo_width
 
 
-    cpu_count = int(os.environ.get("SLURM_CPUS_PER_TASK")) * int(os.environ.get("SLURM_NTASKS")) - 2
+    if "SLURM_CPUS_PER_TASK" in os.environ:
+        cpu_count = int(os.environ["SLURM_CPUS_PER_TASK"]) * int(os.environ.get("SLURM_NTASKS", 1))
+    else:
+        cpu_count = os.cpu_count() or 1
+    cpu_count = max(1, cpu_count - 2)
+    print(f"Using {cpu_count} Stockfish engines", flush=True)
 
     executor = ThreadPoolExecutor(max_workers=cpu_count, initializer=init_worker)
 
     path = base_path / "runs" / "rl" / args.run_name
+    if args.checkpoint_model is None and any(path.glob("model_*.pt")):
+        raise SystemExit(f"ERROR: {path} already has checkpoints. Resume with --checkpoint_model or use a new --run_name.")
     path.mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(path)
 
     # engine = SimpleEngine.popen_uci(base_path / ".." / "Stockfish" / "src" / "stockfish")
     capacity = 200_000
@@ -779,32 +826,49 @@ if __name__ == "__main__":
 
     config = checkpoint["config"]
 
+    if getattr(config, "theme_only", False) and args.lam_elo != 0.0:
+        raise SystemExit("ERROR: themes-only models don't see the target rating, so they can't learn to match it. Use --lam_elo 0.")
+
+    # Settings that must stay the same when a run is resumed
+    can_change = {"run_name", "checkpoint_model", "n_generations", "save_period", "ppo_minibatch_size", "checkpoint_activations", "seed_buffer"}
+    rl_settings = {k: v for k, v in vars(args).items() if k not in can_change}
+    if continue_from_checkpoint:
+        if "rl_settings" not in checkpoint or "buffer" not in checkpoint:
+            raise SystemExit("ERROR: this checkpoint doesn't include its settings and buffer, so it can't be resumed. Start a new run.")
+        saved = checkpoint["rl_settings"]
+        changes = [f"{k}: {saved.get(k)!r} before, {rl_settings.get(k)!r} now" for k in sorted(saved.keys() | rl_settings.keys()) if saved.get(k) != rl_settings.get(k)]
+        if changes:
+            raise SystemExit(f"ERROR: this run used different settings ({'; '.join(changes)}). Use the same ones or a new --run_name.")
+
     if args.rating_predictor is not None:
         if args.rating_predictor == "puzzlenet":
             from puzzlenet_reward import PuzzleNetRating      # needs PUZZLENET_REPO set
             RATING_PREDICTOR = PuzzleNetRating()
         else:
             RATING_PREDICTOR = torch.load(args.rating_predictor, map_location=device, weights_only=False)
-    assert not getattr(config, "elo_only", False) or RATING_PREDICTOR is not None or args.lam_elo == 0.0, \
-        "elo_only RL needs --rating_predictor (or --lam_elo 0)"
+    assert RATING_PREDICTOR is not None or args.lam_elo == 0.0, \
+        "the Elo reward needs --rating_predictor (for a run without the Elo reward, use --lam_elo 0)"
 
-    # Elo-only runs get their own buffer so they don't share puzzles (or diversity references) with theme runs
-    if getattr(config, "elo_only", False):
-        buffer_folder = "rl_elo"
-    elif config.use_context:
-        buffer_folder = "rl_themes"
+    # Each run has its own temporary buffer, so runs can't affect each other. A new run starts from --seed_buffer.
+    # Checkpoints include the buffer, so a resumed run gets back the one it had at that step.
+    buffer_dir = tempfile.TemporaryDirectory(prefix="rl_buffer_", ignore_cleanup_errors=True)
+    buffer = ReplayBuffer(capacity, buffer_dir.name)
+    if continue_from_checkpoint:
+        buffer.load_state_dict(checkpoint["buffer"])
     else:
-        buffer_folder = "rl"
-    buffer_path = base_path / "dataset" / buffer_folder
-    # get_reward samples 2000 puzzles from the buffer each step, so a new buffer must start pre-filled.
-    # Seed rl_elo from the Lichess-initialized "rl" buffer (real puzzles with real ratings) the first time.
-    if buffer_folder == "rl_elo" and not (buffer_path / "metadata.json").exists():
-        import shutil
-        seed_path = base_path / "dataset" / "rl"
-        assert (seed_path / "metadata.json").exists(), \
-            f"{seed_path} not found: run initialize_replay_buffer_with_lichess.py first to seed the Elo buffer"
-        shutil.copytree(seed_path, buffer_path, dirs_exist_ok=True)
-    buffer = ReplayBuffer(capacity, buffer_path)
+        if not os.path.exists(args.seed_buffer):
+            raise SystemExit(f"ERROR: {args.seed_buffer} not found. Build it with make_rl_seed_buffer.py.")
+        with open(args.seed_buffer, "r", encoding="utf-8") as f:
+            seed_puzzles = json.load(f)["puzzles"]
+        for p in seed_puzzles:
+            if chess.Move.from_uci(p["pv"].split()[0]) not in chess.Board(p["fen"]).legal_moves:
+                raise SystemExit(f"ERROR: a solution in {args.seed_buffer} doesn't start with a legal solver move: {p}")
+            buffer.add(p["fen"], p["pv"], p["themes"], p["rating"])
+    if buffer.size < 2000:  # get_reward samples 2000 puzzles at every step
+        raise SystemExit(f"ERROR: the buffer has {buffer.size} puzzles, but RL needs at least 2000")
+    print(f"Buffer: {buffer.size} puzzles", flush=True)
+
+    writer = SummaryWriter(path)
 
     model = MaskedDiffusion(config)
     state_dict = {k.removeprefix("module.").removeprefix("_orig_mod."): v for k, v in checkpoint["model"].items()}
@@ -836,16 +900,28 @@ if __name__ == "__main__":
             "model": raw_model.state_dict(),
             "config": config,
             "optimizer": optimizer.state_dict(),
-            "step": step_val
+            "step": step_val,
+            "buffer": buffer.state_dict(),
+            "rl_settings": rl_settings
         }
-        torch.save(save_dict, checkpoint_path)
+        # Save to a temporary file first, so an interrupted save can't leave a broken checkpoint
+        tmp_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
+        torch.save(save_dict, tmp_path)
+        os.replace(tmp_path, checkpoint_path)
 
     try:
         for step in range(start_step, args.n_generations):
-            train_ddpo(model, reference_model, optimizer, scheduler, config, device, args, step)
+            reward, seconds = train_ddpo(model, reference_model, optimizer, scheduler, config, device, args, step)
             
-            if step > 0 and step % args.save_period == 0:
-                save_state(step)
+            done = step + 1
+            total = sum(seconds.values())
+            print(f"step {done}/{args.n_generations} | reward {reward:.3f} | {total:.1f} s ("
+                  + ", ".join(f"{name} {value:.1f}" for name, value in seconds.items())
+                  + f") | about {total * (args.n_generations - done) / 3600:.1f} h left at this speed", flush=True)
+
+            # model_0000250.pt means 250 steps are done
+            if done % args.save_period == 0 or done == args.n_generations:
+                save_state(done)
     finally:
         executor.shutdown(wait=True)
         for engine in engines:
@@ -854,5 +930,4 @@ if __name__ == "__main__":
             except Exception:
                 pass
 
-    save_state(args.n_generations)
     writer.close()
