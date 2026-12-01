@@ -62,6 +62,11 @@ def main():
     parser.add_argument("--dataset_dir", type=str, default="with_best_move", help="folder under src/dataset/ holding trainset.pt and testset.pt")
     parser.add_argument("--grad_accum_steps", type=int, default=1, help="split each batch into this many micro-batches: same effective batch size, less GPU memory")
 
+    parser.add_argument("--validation_batch_size", type=int, default=None)
+    parser.add_argument("--generation_batch_size", type=int, default=1024)
+    parser.add_argument("--skip_initial_eval", action="store_true")
+    parser.add_argument("--require_cfg", action="store_true")
+
     args = parser.parse_args()
     distributed = args.distributed
     continue_from_checkpoint = args.checkpoint_name != None
@@ -86,6 +91,9 @@ def main():
             predict_moves=args.predict_moves,
             use_context=True, elo_only=True, cond_drop=args.cond_drop,
         )
+
+    if args.require_cfg and not (config.use_context and getattr(config, "elo_only", False) and 0 < config.cond_drop < 1):
+        parser.error("--require_cfg needs Elo-only conditioning and 0 < cond_drop < 1")
 
     # ====================== DEVICE ======================
     if distributed:
@@ -151,7 +159,7 @@ def main():
     assert local_batch_size % args.grad_accum_steps == 0, "per-GPU batch size must be divisible by --grad_accum_steps"
     trainloader = DataLoader(trainset, batch_size=local_batch_size, shuffle=not distributed, sampler=trainsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
     # validation runs without gradients, but scale it down with the micro-batch size too so it fits in memory
-    validationloader = DataLoader(testset, batch_size=8 * local_batch_size // args.grad_accum_steps,shuffle=not distributed, sampler=validationsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
+    validationloader = DataLoader(testset, batch_size=args.validation_batch_size or 8 * local_batch_size // args.grad_accum_steps,shuffle=not distributed, sampler=validationsampler, num_workers=10 if distributed else 0, pin_memory=distributed)
 
     # ====================== MODEL ======================
     model = MaskedDiffusion(config)  # elo_only=True: no theme_embedding is created
@@ -170,19 +178,23 @@ def main():
     scheduler2 = CosineAnnealingLR(optimizer, T_max=config.n_steps, eta_min=0.1 * config.lr)
     lr_scheduler = SequentialLR(optimizer, schedulers=[scheduler1, scheduler2], milestones=[1000])
     if continue_from_checkpoint:
-        # Replay the schedule up to the checkpoint's step. Passing last_epoch to SequentialLR doesn't advance the
-        # schedulers inside it, so the cosine decay would restart from 0 on every resume.
-        for _ in range(checkpoint["step"]):
-            lr_scheduler.step()
-        scheduled_lrs = [group["lr"] for group in optimizer.param_groups]
-        try:
+        if "lr_scheduler" in checkpoint:
+            lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
             optimizer.load_state_dict(checkpoint["optimizer"])
-        except Exception as e:
-            pass
-        # Loading the optimizer also restores its saved lr, which is off-schedule in checkpoints from runs that were
-        # resumed before this fix. The cosine update builds on the current lr, so put the scheduled value back.
-        for group, scheduled_lr in zip(optimizer.param_groups, scheduled_lrs):
-            group["lr"] = scheduled_lr
+        else:
+            # Replay the schedule up to the checkpoint's step. Passing last_epoch to SequentialLR doesn't advance the
+            # schedulers inside it, so the cosine decay would restart from 0 on every resume.
+            for _ in range(checkpoint["step"]):
+                lr_scheduler.step()
+            scheduled_lrs = [group["lr"] for group in optimizer.param_groups]
+            try:
+                optimizer.load_state_dict(checkpoint["optimizer"])
+            except Exception as e:
+                pass
+            # Loading the optimizer also restores its saved lr, which is off-schedule in checkpoints from runs that were
+            # resumed before this fix. The cosine update builds on the current lr, so put the scheduled value back.
+            for group, scheduled_lr in zip(optimizer.param_groups, scheduled_lrs):
+                group["lr"] = scheduled_lr
 
     # ====================== LOSS FUNCTION ======================
     def compute_loss(model: MaskedDiffusion, fens, moves, themes=None, ratings=None, drop_elo=None):
@@ -284,12 +296,15 @@ def main():
             "model": base_model.state_dict(),
             "config": config,
             "optimizer": optimizer.state_dict(),
+            "lr_scheduler": lr_scheduler.state_dict(),
             "epoch": epoch,
             "step": step
         }
         torch.save(checkpoint, checkpoint_path)
 
     def evaluate_puzzles(step):
+        if args.n_evaluation_positions == 0:
+            return
         model.eval()
         local_n = args.n_evaluation_positions // world_size
         if rank == 0:
@@ -325,7 +340,7 @@ def main():
         local_counter_intuitive_unique = 0
         
         unwrapped_model = model.module if distributed else model
-        batch_size = 1024
+        batch_size = args.generation_batch_size
         
         while generated_count < local_n:
             b = min(batch_size, local_n - generated_count)
@@ -394,7 +409,7 @@ def main():
     if continue_from_checkpoint: step = checkpoint["step"]
     if continue_from_checkpoint: epoch = checkpoint["epoch"]
 
-    if not continue_from_checkpoint: evaluate_puzzles(step)
+    if not continue_from_checkpoint and not args.skip_initial_eval: evaluate_puzzles(step)
     ended = False
     total = torch.zeros(3, dtype=torch.float32, device=device)
     while not ended:
@@ -448,11 +463,11 @@ def main():
 
                 model.train()
             
-            if step % args.evaluation_interval == 0:
+            if args.n_evaluation_positions and step % args.evaluation_interval == 0:
                 evaluate_puzzles(step)
             
             # create a checkpoint
-            if step % config.save_interval == 0:
+            if step % config.save_interval == 0 or step >= config.n_steps:
                 if master_process:
                     save_state()
 
