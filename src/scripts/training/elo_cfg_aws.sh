@@ -1,4 +1,7 @@
 #!/bin/bash
+# NOTE: THIS IS NOT NEEDED IF elo_sft_aws.sh WAS RUN WITH cond_drop NONZERO, IF THIS IS THE CASE THEN
+# THIS TRAINING SCRIPT IS REDUNDANT
+
 # Train an Elo-only model with conditioning dropout for CFG on one EC2 GPU.
 # Start from scratch in a new run directory; resume the newest checkpoint otherwise.
 #
