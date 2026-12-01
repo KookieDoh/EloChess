@@ -14,6 +14,7 @@ from time import perf_counter
 import os
 import random
 
+from generation_settings import check_output, generation_settings, save_settings, settings_path
 from MaskedDiffusion.model import MaskedDiffusion
 from metrics.theme_conditioning import generate_random_themes, theme_reward
 from tokenization.tokenization import theme_preprocessor, scale_ratings, tokens_to_fen, tokens_to_move, unscale_ratings
@@ -77,7 +78,29 @@ if torch.cuda.is_available():
     torch.cuda.manual_seed(rank_seed)
 
 base_path = Path("./src")
-checkpoint = torch.load(base_path / "runs" / args.run_type / args.run_name / args.checkpoint_name, map_location="cpu", weights_only=False)
+checkpoint_path = base_path / "runs" / args.run_type / args.run_name / args.checkpoint_name
+
+# Distribute total n_fens among SLURM tasks
+local_n = args.n_fens // world_size
+if rank < args.n_fens % world_size:
+    local_n += 1
+
+output_path = base_path / "Generate_positions" / args.output_file
+output_path.parent.mkdir(parents=True, exist_ok=True)
+
+if distributed:
+    local_output_path = output_path.with_name(f"{output_path.stem}_rank{rank}{output_path.suffix}")
+else:
+    local_output_path = output_path
+
+# Check existing results before loading the model or starting Stockfish. In a distributed run, also check the
+# merged file, because the merge at the end replaces it.
+settings = generation_settings(args, checkpoint_path)
+check_output(local_output_path, settings, local_n)
+if distributed:
+    check_output(output_path, settings, args.n_fens)
+
+checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
 
 config = checkpoint["config"]
 if not config.use_context and (args.target_rating is not None or args.guidance_scale != 1.0):
@@ -166,20 +189,6 @@ def process_puzzle(fen_tokens, move_tokens, base_theme, base_rating, device):
         engine_pool.put(engine)
 
 
-# Distribute total n_fens among SLURM tasks
-local_n = args.n_fens // world_size
-if rank < args.n_fens % world_size:
-    local_n += 1
-
-output_path = base_path / "Generate_positions" / args.output_file
-output_path.parent.mkdir(parents=True, exist_ok=True)
-
-if distributed:
-    local_output_path = output_path.with_name(f"{output_path.stem}_rank{rank}{output_path.suffix}")
-else:
-    local_output_path = output_path
-
-# Use a separate output filename for each guidance scale, target Elo, and seed.
 # Check existing lines if resuming
 existing_count = 0
 if local_output_path.exists():
@@ -197,6 +206,9 @@ else:
     remaining = local_n - existing_count
     if existing_count > 0 and master_process:
         print(f"Resuming {local_output_path}: {existing_count}/{local_n} positions already exist, generating remaining {remaining}...", flush=True)
+
+if remaining > 0:
+    save_settings(local_output_path, settings)
 
 iteration = 0
 total_iterations = (remaining + batch_size - 1) // batch_size if remaining > 0 else 0
@@ -282,6 +294,7 @@ try:
         if prev_cpu_thread is not None:
             prev_cpu_thread.join()
             df_batch = pd.DataFrame(prev_results)
+            df_batch["guidance_scale"] = args.guidance_scale
             write_header = not local_output_path.exists() or os.path.getsize(local_output_path) == 0
             df_batch.to_csv(local_output_path, mode='a', index=False, header=write_header)
             prev_cpu_thread = None
@@ -321,11 +334,13 @@ if distributed:
                 try:
                     dfs.append(pd.read_csv(r_path))
                     r_path.unlink()
+                    settings_path(r_path).unlink(missing_ok=True)
                 except Exception as e:
                     print(f"Error reading/deleting rank file {r_path}: {e}", flush=True)
         if dfs:
             merged_df = pd.concat(dfs, ignore_index=True)
             merged_df.to_csv(output_path, index=False)
+            save_settings(output_path, settings)
             print(f"Successfully merged {len(merged_df)} positions and saved to {output_path}", flush=True)
         else:
             print(f"Warning: No rank files found to merge.", flush=True)

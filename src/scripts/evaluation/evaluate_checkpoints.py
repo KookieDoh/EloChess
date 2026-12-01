@@ -15,6 +15,7 @@ import os
 import re
 import random
 
+from generation_settings import check_output, generation_settings, save_settings
 from MaskedDiffusion.model import MaskedDiffusion
 from metrics.theme_conditioning import generate_random_themes, theme_reward
 from tokenization.tokenization import theme_preprocessor, scale_ratings, tokens_to_fen, tokens_to_move, unscale_ratings
@@ -64,6 +65,10 @@ except Exception:
 print(f"Found {len(checkpoint_paths)} checkpoints to evaluate in order:")
 for p in checkpoint_paths:
     print(f" - {p.name}")
+
+# Check every existing CSV before starting, so a mismatch can't stop the run partway through
+for p in checkpoint_paths:
+    check_output(output_dir / p.with_suffix(".csv").name, generation_settings(args, p), args.n_fens)
 
 # Setup Stockfish pool once
 slurm_cpus = os.getenv("SLURM_CPUS_PER_TASK") or os.getenv("SLURM_CPUS_PER_GPU")
@@ -154,7 +159,6 @@ try:
         if args.seed is not None:
             torch.manual_seed(args.seed)
             random.seed(args.seed)
-        # use separate output directory for each guidance scale, target Elo, and seed.
         output_file_name = cp_path.with_suffix(".csv").name
         output_path = output_dir / output_file_name
         
@@ -184,6 +188,7 @@ try:
         model.to(device=device)
         model.eval()
         
+        save_settings(output_path, generation_settings(args, cp_path))
         remaining = args.n_fens - existing_count
         batch_size = args.batch_size
         iteration = 0
@@ -277,6 +282,7 @@ try:
             if prev_cpu_thread is not None:
                 prev_cpu_thread.join()
                 df_batch = pd.DataFrame(prev_results)
+                df_batch["guidance_scale"] = args.guidance_scale
                 write_header = not output_path.exists() or os.path.getsize(output_path) == 0
                 df_batch.to_csv(output_path, mode='a', index=False, header=write_header)
                 prev_cpu_thread = None
