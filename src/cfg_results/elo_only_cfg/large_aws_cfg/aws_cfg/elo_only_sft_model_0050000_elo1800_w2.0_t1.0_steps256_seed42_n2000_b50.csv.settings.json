@@ -1,0 +1,11 @@
+{
+  "checkpoint": "supervised/elo_only_sft/model_0050000.pt",
+  "guidance_scale": 2.0,
+  "target_rating": 1800.0,
+  "seed": 42,
+  "temperature": 1.0,
+  "steps": 256,
+  "context_dataset": "test",
+  "dataset_dir": "with_best_move",
+  "generate_move_last": false
+}
