@@ -115,6 +115,14 @@ class MaskedDiffusion(nn.Module):
     @torch.compile
     @torch.no_grad()
     def sample(self, theme_tokens=None, ratings=None, batch_size=1, steps=256, temperature=1.0, generate_move_last=True, compute_kl=False, compute_entropy=False, ref_model=None, guidance_scale=1.0):
+        return self._sample(theme_tokens, ratings, batch_size, steps, temperature, generate_move_last, compute_kl, compute_entropy, ref_model, guidance_scale, None)
+
+    @torch.no_grad()
+    def sample_guided(self, theme_tokens=None, ratings=None, batch_size=1, steps=256, temperature=1.0, generate_move_last=True, compute_kl=False, compute_entropy=False, ref_model=None, guidance_scale=1.0, classifier_guidance=None):
+        # Not compiled: classifier guidance (guidance.py) needs gradients inside the sampling loop.
+        return self._sample(theme_tokens, ratings, batch_size, steps, temperature, generate_move_last, compute_kl, compute_entropy, ref_model, guidance_scale, classifier_guidance)
+
+    def _sample(self, theme_tokens, ratings, batch_size, steps, temperature, generate_move_last, compute_kl, compute_entropy, ref_model, guidance_scale, classifier_guidance):
         if theme_tokens is not None:
             batch_size = len(theme_tokens)
             device = theme_tokens.device
@@ -149,6 +157,8 @@ class MaskedDiffusion(nn.Module):
                     alpha_s = torch.ones_like(alpha_s)
                 
                 logits = self.guided_logits(tokens, theme_tokens, ratings, guidance_scale=guidance_scale)
+                if classifier_guidance is not None and ratings is not None:
+                    logits = classifier_guidance(logits, tokens, ratings)   # ratings are the SCALED target ratings
                 probs = F.softmax(logits / temperature, dim=2)
                 
                 p_unmask = (alpha_s - alpha_t) / (1.0 - alpha_t + 1e-13)
