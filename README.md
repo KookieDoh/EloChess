@@ -2,24 +2,10 @@
 
 This repository contains the official code for our paper `Conditional Generation of Creative Chess Puzzles with Diffusion Models`.
 
-**Authors:** [Aatu Selkee](https://openreview.net/profile?id=~Aatu_Selkee1), [Severi Rissanen](https://openreview.net/profile?id=~Severi_Rissanen1), [Xidong Feng](https://openreview.net/profile?id=~Xidong_Feng1), [Tom Zahavy](https://openreview.net/profile?id=~Tom_Zahavy2), and [Eric Malmi](https://openreview.net/profile?id=~Eric_Malmi1).
+Original **Authors:** [Aatu Selkee](https://openreview.net/profile?id=~Aatu_Selkee1), [Severi Rissanen](https://openreview.net/profile?id=~Severi_Rissanen1), [Xidong Feng](https://openreview.net/profile?id=~Xidong_Feng1), [Tom Zahavy](https://openreview.net/profile?id=~Tom_Zahavy2), and [Eric Malmi](https://openreview.net/profile?id=~Eric_Malmi1).
+Authors: Isabella Webber, Jessica Chen, Anna Boeva
 
-## Overview
 
-Procedurally generating high-quality, aesthetic, and controllable chess puzzles is a complex task. Traditional methods rely on filtering positions from human play. In this project, we train a generative model for chess puzzle generation. Furthermore, we employ Reinforcement Learning via Denoising Diffusion Policy Optimization (DDPO) for further model training.
-
-### Key Contributions
-- **Masked Diffusion for Chess:** A novel application of discrete diffusion models for generating chess positions.
-- **RL-based Alignment (DDPO):** Utilizing Stockfish evaluations and theme heuristics as reward signals to steer the diffusion process towards better puzzles.
-- **Controllable Generation:** Generating puzzles conditional on themes, ratings, partial board states and best moves.
-
----
-
-## Master's Thesis
-
-This paper extends Aatu Selkee's master's thesis. The thesis was written with guidance from Adjunct Professor Eric Malmi and Professor Nuutti Hyvönen as well as all other co-authors. The thesis and presentation are presented in [`Thesis/`](Thesis/) and [`Thesis Presentation/`](Thesis%20Presentation/) for interested readers.
-
----
 
 ## Environment Setup
 
@@ -67,6 +53,8 @@ To train the base Masked Diffusion model on a dataset of chess puzzles:
 sbatch src/scripts/training/supervised.sh
 ```
 
+For our ELO Supervised training, we used the script src/scripts/training/elo_sft.sh
+
 ### 2. Reinforcement Learning (DDPO)
 
 To train a pre-trained supervised model using DDPO:
@@ -74,6 +62,70 @@ To train a pre-trained supervised model using DDPO:
 ```bash
 sbatch src/scripts/training/train_rl_ddpo.sh
 ```
+
+For ELO reward we used src/scripts/training/rl_aws.sh
+
+## CFG
+
+TO RUN CFG ON THEME_ELO.pt
+
+ssh -i "elo-chess.pem" ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com
+
+
+setup same
+scp -i elo-chess.pem -r testset.pt ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src/dataset/with_best_move_sft
+
+
+scp -i elo-chess.pem -r model_0050000_theme_elo.pt ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src
+
+mv model_0050000_theme_elo.pt model_0050000.pt
+
+move to src/runs/supervised/elo_only_sft/:
+
+mv model_0050000.pt runs/supervised/elo_only_sft
+
+
+
+
+> chmod +x src/scripts/generation/generate_cfg_aws.sh
+> tmux new -s cfg
+> ./src/scripts/generation/generate_cfg_aws.sh
+
+
+> scp -i elo-chess.pem -r ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src/Generate_positions/aws_cfg ./theme_elo/aws_cfg
+
+
+
+> TARGET_RATINGS="1200 1800 2400" SCALES="1.0 1.5 2.0 3.0" N_FENS=2000 \
+ bash src/scripts/generation/generate_cfg_aws.sh
+ 
+ 
+Copy results:
+
+scp -i elo-chess.pem -r ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src/Generate_positions/aws_cfg ./theme_elo/large_aws_cfg
+
+
+
+Done with instance.
+
+
+
+to calculate legal, unique, CI %:
+> summarize_cfg_results.py
+
+to calculate Elo MAE:
+> python .\src\scripts\evaluation\score_puzzlenet.py (
+>>     Get-ChildItem ".\src\cfg_results\elo_only_cfg\large_aws_cfg\aws_cfg" -Filter "*.csv" -File |
+>>     Where-Object { $_.Name -like "*_n2000_*" }
+>> ).FullName
+
+
+
+$files = (Get-ChildItem ".\src\theme_elo_cfg_results\theme_elo\large_aws_cfg\aws_cfg" `
+    -Filter "*_n2000_b50.csv" -File).FullName
+
+python .\src\scripts\evaluation\score_puzzlenet.py $files `
+    --output ".\src\theme_elo_cfg_results\theme_elo\large_aws_cfg\aws_cfg_puzzlenet_scored.csv"
 
 ### 3. Evaluation
 
@@ -100,6 +152,8 @@ sbatch src/scripts/training/train_rl_ddpo.sh
   ```bash
   sbatch src/scripts/evaluation/recompute_evaluations.sh
   ```
+
+  The two colab scripts ChessProject.ipynb (baseline) and colab_eval_sft.ipynb (all other checkpoints) were used for evaluating metrics
 
 ### 4. Generation and Conditioning Experiments
 
