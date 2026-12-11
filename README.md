@@ -68,64 +68,32 @@ For ELO reward we used src/scripts/training/rl_aws.sh
 ## CFG
 
 TO RUN CFG ON THEME_ELO.pt
+We ran CFG on the elo-only-trained model.pt and theme-and-elo-trained model.pt (each were trained for 50000 epochs).
 
-ssh -i "elo-chess.pem" ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com
-
-
-setup same
-scp -i elo-chess.pem -r testset.pt ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src/dataset/with_best_move_sft
-
-
-scp -i elo-chess.pem -r model_0050000_theme_elo.pt ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src
-
-mv model_0050000_theme_elo.pt model_0050000.pt
-
-move to src/runs/supervised/elo_only_sft/:
-
-mv model_0050000.pt runs/supervised/elo_only_sft
-
-
-
+On an AWS E2 instance, g6e.xlarge, ran CFG (takes about 2 hours).
 
 > chmod +x src/scripts/generation/generate_cfg_aws.sh
 > tmux new -s cfg
 > ./src/scripts/generation/generate_cfg_aws.sh
 
-
-> scp -i elo-chess.pem -r ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src/Generate_positions/aws_cfg ./theme_elo/aws_cfg
-
-
-
 > TARGET_RATINGS="1200 1800 2400" SCALES="1.0 1.5 2.0 3.0" N_FENS=2000 \
  bash src/scripts/generation/generate_cfg_aws.sh
  
- 
-Copy results:
-
-scp -i elo-chess.pem -r ubuntu@ec2-3-19-26-251.us-east-2.compute.amazonaws.com:/home/ubuntu/elo-chess-home/EloChess/src/Generate_positions/aws_cfg ./theme_elo/large_aws_cfg
-
-
-
-Done with instance.
-
-
-
-to calculate legal, unique, CI %:
+To calculate legal, unique, CI %:
 > summarize_cfg_results.py
 
-to calculate Elo MAE:
+To calculate Elo MAE:
 > python .\src\scripts\evaluation\score_puzzlenet.py (
->>     Get-ChildItem ".\src\cfg_results\elo_only_cfg\large_aws_cfg\aws_cfg" -Filter "*.csv" -File |
->>     Where-Object { $_.Name -like "*_n2000_*" }
->> ).FullName
-
-
+>     Get-ChildItem ".\src\cfg_results\elo_only_cfg\large_aws_cfg\aws_cfg" -Filter "*.csv" -File |
+>     Where-Object { $_.Name -like "*_n2000_*" }
+> ).FullName
 
 $files = (Get-ChildItem ".\src\theme_elo_cfg_results\theme_elo\large_aws_cfg\aws_cfg" `
     -Filter "*_n2000_b50.csv" -File).FullName
 
 python .\src\scripts\evaluation\score_puzzlenet.py $files `
     --output ".\src\theme_elo_cfg_results\theme_elo\large_aws_cfg\aws_cfg_puzzlenet_scored.csv"
+
 
 ### 3. Evaluation
 
@@ -174,3 +142,8 @@ python .\src\scripts\evaluation\score_puzzlenet.py $files `
   ```bash
   sbatch src/scripts/generation/compute_diffusion_trajectories.sh
   ```
+
+### Obtain figures
+
+Run:
+> python .\generate_chess_results_figures.py --output-dir .\figures
