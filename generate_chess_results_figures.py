@@ -135,13 +135,26 @@ def rl_diversity(output_dir: Path, dpi: int) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(9.2, 6.3))
 
     for ax, (title, (values, errors)) in zip(axes.flat, metrics.items()):
-        ax.bar(x, values, yerr=errors, color=colors, edgecolor="white", linewidth=0.5)
+        bars = ax.bar(
+            x, values, yerr=errors, color=colors, edgecolor="white", linewidth=0.5
+        )
         ax.axvline(2.5, color="black", alpha=0.25, linewidth=0.8)
         ax.set_title(title)
         ax.set_ylabel("Distance")
         ax.set_xticks(x, labels, rotation=0, ha="center")
         ax.tick_params(axis="x", labelsize=8, pad=4)
-        ax.margins(y=0.12)
+        # Place each value above its error bar rather than directly on the bar.
+        offset = 0.018 * max(values)
+        for bar, value, error in zip(bars, values, errors):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                value + error + offset,
+                f"{value:.3f}",
+                ha="center",
+                va="bottom",
+                fontsize=7,
+            )
+        ax.margins(y=0.18)
 
     from matplotlib.patches import Patch
 
@@ -181,12 +194,34 @@ def supervised_and_rl_results(output_dir: Path, dpi: int) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(8.2, 6.0))
 
     for ax, (title, (values, errors)) in zip(axes.flat, metrics.items()):
-        ax.bar(x, values, yerr=errors, color=colors, edgecolor="white", linewidth=0.5)
+        bars = ax.bar(
+            x, values, yerr=errors, color=colors, edgecolor="white", linewidth=0.5
+        )
         ax.set_title(title)
         ax.set_xticks(x, labels, rotation=0, ha="center")
         ax.tick_params(axis="x", labelsize=8, pad=4)
         ax.set_ylabel(title)
-        ax.margins(y=0.15)
+        # Use metric-specific spacing so labels sit just above the error bars
+        # despite the very different percentage and Elo scales.
+        if title == "Legal (%)":
+            offset, formatter = 0.15, lambda value: f"{value:.2f}"
+        elif title == "Unique (%)":
+            offset, formatter = 1.0, lambda value: f"{value:.2f}"
+        elif title == "Counter-intuitive, of unique (%)":
+            offset, formatter = 0.06, lambda value: f"{value:.2f}"
+        else:  # Elo MAE
+            offset, formatter = 10.0, lambda value: f"{value:.0f}"
+
+        for bar, value, error in zip(bars, values, errors):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                value + error + offset,
+                formatter(value),
+                ha="center",
+                va="bottom",
+                fontsize=7,
+            )
+        ax.margins(y=0.20)
         if title == "Legal (%)":
             ax.set_ylim(92, 101)
 
@@ -252,6 +287,9 @@ def cfg_results(output_dir: Path, dpi: int) -> None:
         ax.set_ylabel(title)
         ax.set_xticks(w)
         ax.set_xlabel("CFG guidance scale $w$")
+        # sharex=True suppresses top-row tick labels by default; explicitly
+        # show the guidance-scale values on all four panels.
+        ax.tick_params(axis="x", labelbottom=True)
         if title == "Legal (%)":
             ax.set_ylim(91.5, 98)
 

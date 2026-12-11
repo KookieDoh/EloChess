@@ -4,7 +4,7 @@
 For each CSV, this script reports:
   * Legal (%)  = mean(is_legal) over all generated positions
   * Unique (%) = mean(is_puzzle) over all generated positions
-  * CI (%)     = mean(counter_intuitive) over rows where it was evaluated
+  * CI (%)     = counter-intuitive unique puzzles / all unique puzzles
   * Elo MAE    = mean(abs(predicted_rating - target_rating))
 
 The generation CSVs do not necessarily contain predicted ratings. In that case,
@@ -57,7 +57,7 @@ def parse_bool_series(series: pd.Series) -> pd.Series:
 
 
 def percentage(series: pd.Series) -> tuple[int, int, float, float]:
-    """Return positive count, evaluated count, percentage, and binomial SE."""
+    """Return positive count, denominator, percentage, and approximate 95% CI margin."""
     evaluated = series.dropna().astype(bool)
     n = len(evaluated)
     if n == 0:
@@ -66,8 +66,8 @@ def percentage(series: pd.Series) -> tuple[int, int, float, float]:
     positive = int(evaluated.sum())
     proportion = positive / n
     pct = 100.0 * proportion
-    standard_error = 100.0 * math.sqrt(proportion * (1.0 - proportion) / n)
-    return positive, n, pct, standard_error
+    margin_95 = 196.0 * math.sqrt(proportion * (1.0 - proportion) / n)
+    return positive, n, pct, margin_95
 
 
 def constant_or_mixed(series: pd.Series):
@@ -107,9 +107,15 @@ def summarize_file(
     unique = parse_bool_series(df["is_puzzle"])
     counter_intuitive = parse_bool_series(df["counter_intuitive"])
 
-    legal_count, legal_n, legal_pct, legal_se = percentage(legal)
-    unique_count, unique_n, unique_pct, unique_se = percentage(unique)
-    ci_count, ci_n, ci_pct, ci_se = percentage(counter_intuitive)
+    legal_count, legal_n, legal_pct, legal_95ci = percentage(legal)
+    unique_count, unique_n, unique_pct, unique_95ci = percentage(unique)
+
+    # Match colab_eval_sft.ipynb exactly: CI is the percentage of unique
+    # positions that are also counter-intuitive. Missing CI values for unique
+    # positions count as False, so the denominator remains all unique puzzles.
+    unique_mask = unique.fillna(False).astype(bool)
+    ci_among_unique = counter_intuitive.loc[unique_mask].fillna(False)
+    ci_count, ci_n, ci_pct, ci_95ci = percentage(ci_among_unique)
 
     pred_col = find_prediction_column(df, prediction_column)
     elo_mae = math.nan
@@ -150,15 +156,15 @@ def summarize_file(
         "legal_count": legal_count,
         "legal_n": legal_n,
         "legal_pct": legal_pct,
-        "legal_se": legal_se,
+        "legal_95ci": legal_95ci,
         "unique_count": unique_count,
         "unique_n": unique_n,
         "unique_pct": unique_pct,
-        "unique_se": unique_se,
+        "unique_95ci": unique_95ci,
         "ci_count": ci_count,
         "ci_n": ci_n,
         "ci_pct": ci_pct,
-        "ci_se": ci_se,
+        "ci_95ci": ci_95ci,
         "elo_mae": elo_mae,
         "elo_n": elo_n,
         "prediction_column": pred_col or "",
@@ -172,29 +178,20 @@ def csv_files(folder: Path, recursive: bool) -> Iterable[Path]:
 
 
 def display_table(summary: pd.DataFrame) -> None:
-    view = summary[
-        [
-            "file",
-            "target_rating",
-            "guidance_scale",
-            "n_generated",
-            "legal_pct",
-            "unique_pct",
-            "ci_pct",
-            "elo_mae",
-            "elo_n",
-        ]
-    ].copy()
-    view = view.rename(
-        columns={
-            "legal_pct": "Legal (%)",
-            "unique_pct": "Unique (%)",
-            "ci_pct": "CI (%)",
-            "elo_mae": "Elo MAE",
-        }
-    )
-    for column in ("Legal (%)", "Unique (%)", "CI (%)", "Elo MAE"):
-        view[column] = pd.to_numeric(view[column], errors="coerce").round(2)
+    def with_ci(row, metric):
+        pct = row[f"{metric}_pct"]
+        margin = row[f"{metric}_95ci"]
+        if pd.isna(pct):
+            return "N/A"
+        return f"{pct:.2f} ± {margin:.2f}"
+
+    view = summary[["file", "target_rating", "guidance_scale", "n_generated", "elo_mae", "elo_n"]].copy()
+    view["Legal (%)"] = summary.apply(lambda row: with_ci(row, "legal"), axis=1)
+    view["Unique (%)"] = summary.apply(lambda row: with_ci(row, "unique"), axis=1)
+    view["CI of unique (%)"] = summary.apply(lambda row: with_ci(row, "ci"), axis=1)
+    view["Elo MAE"] = pd.to_numeric(view.pop("elo_mae"), errors="coerce").round(2)
+    view = view[["file", "target_rating", "guidance_scale", "n_generated",
+                 "Legal (%)", "Unique (%)", "CI of unique (%)", "Elo MAE", "elo_n"]]
     print(view.to_string(index=False, na_rep="N/A"))
 
 
